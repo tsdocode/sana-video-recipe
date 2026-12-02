@@ -116,6 +116,22 @@ class FP8Weight(nn.Module):
         return out
 
 
+class BF16Weight(nn.Module):
+    """Lossless fused BF16 weight matrix [N, K] + optional BF16 bias (0% quantization!)."""
+
+    def __init__(self, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> None:
+        super().__init__()
+        self.out_features, self.in_features = weight.shape
+        self.register_buffer("w", weight.detach().to(torch.bfloat16).contiguous())
+        if bias is not None:
+            self.register_buffer("bias", bias.detach().to(torch.bfloat16).contiguous())
+        else:
+            self.bias = None
+
+    def matmul_bf16(self, x2d: torch.Tensor, add_bias: bool = True) -> torch.Tensor:
+        return F.linear(x2d, self.w, self.bias if add_bias else None)
+
+
 def _make_weight(
     lin_a: nn.Linear, lin_b: Optional[nn.Linear], fmt: str, nvfp4_backend: str = "cudnn"
 ) -> nn.Module:
@@ -132,6 +148,8 @@ def _make_weight(
         b = lin_a.bias.detach() if lin_a.bias is not None else None
     if fmt == "nvfp4":
         return NVFP4Weight(w, b, backend=nvfp4_backend)
+    if fmt == "bf16":
+        return BF16Weight(w, b)
     return FP8Weight(w, b)
 
 
@@ -171,13 +189,13 @@ def _extract_block_weights(base_model: nn.Module, fmt: str, use_peft_base: bool 
 # ---------------------------------------------------------------------------
 def _rms_norm_last(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     xf = x.float()
-    return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype) * weight
+    return (weight.float() * (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps))).to(x.dtype)
 
 
 def _rms_norm_dim_m2(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     xf = x.float()
-    normed = (xf * torch.rsqrt(xf.pow(2).mean(dim=-2, keepdim=True) + eps)).to(x.dtype)
-    return normed * weight.view(1, 1, -1, 1)
+    normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-2, keepdim=True) + eps)
+    return (weight.float().view(1, 1, -1, 1) * normed).to(x.dtype)
 
 
 def _modulate_vid_ref_fast(
@@ -224,6 +242,13 @@ def _bias_silu_mul_pad_nvfp4(gu: torch.Tensor, bias_gu: Optional[torch.Tensor], 
         h = F.pad(h, (0, 0, 0, pad_m))
     gs = ((448.0 * 6.0) / h.abs().amax().float().clamp(min=1e-12)).view(1)
     return h, gs
+
+
+def _bias_silu_mul_bf16(gu: torch.Tensor, bias_gu: Optional[torch.Tensor]) -> torch.Tensor:
+    if bias_gu is not None:
+        gu = gu + bias_gu
+    g, u = gu.chunk(2, dim=-1)
+    return F.silu(g) * u
 
 
 def _bias_silu_mul_pad_fp8(gu: torch.Tensor, bias_gu: Optional[torch.Tensor], pad_m: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -380,17 +405,22 @@ class FastNVFP4Engine(nn.Module):
         t0 = time.perf_counter()
         dev = next(omniref.parameters()).device
 
-        # 1. If PEFT LoRA is attached and base handoff requested, snapshot clean base FP8 weights!
+        # 1. If PEFT LoRA is attached and base handoff requested, snapshot clean base weights (INCLUDING x_embedder.proj Conv3d!)
         is_peft = hasattr(omniref.base, "disable_adapter")
         self.base_weights_fp8: Optional[nn.ModuleDict] = None
         self.base_beta_projs: Optional[nn.ModuleList] = None
         self.base_kv_linears: Optional[nn.ModuleList] = None
+        self.base_x_embedder_proj: Optional[nn.Module] = None
 
         if is_peft and enable_base_handoff:
             with omniref.base.disable_adapter():
                 m_raw = omniref._unwrap_base()
-                # Always keep base handoff in crisp FP8 (0.037 rel_l2 -> clean skin & fine detail!)
-                self.base_weights_fp8 = _extract_block_weights(m_raw, fmt="fp8", use_peft_base=True)
+                base_fmt = "bf16" if precision == "bf16" else "fp8"
+                self.base_weights_fp8 = _extract_block_weights(m_raw, fmt=base_fmt, use_peft_base=True)
+                if base_fmt == "bf16":
+                    # Keep clean BF16 base weights in CPU RAM (~8.5 GB) until handoff steps to stay under 11 GB VRAM!
+                    self.base_weights_fp8.to("cpu")
+                self.base_x_embedder_proj = copy.deepcopy(_base_lin(m_raw.x_embedder.proj))
                 self.base_beta_projs = nn.ModuleList()
                 self.base_kv_linears = nn.ModuleList()
                 for idx, blk in enumerate(m_raw.blocks):
@@ -399,6 +429,7 @@ class FastNVFP4Engine(nn.Module):
                     else:
                         self.base_beta_projs.append(nn.Identity())
                     self.base_kv_linears.append(copy.deepcopy(_base_lin(blk.cross_attn.kv_linear)))
+            torch.cuda.empty_cache()
 
         # 2. Merge LoRA into base and set BF16 FlashAttention on the 8 Softmax anchor layers
         if is_peft:
@@ -412,16 +443,17 @@ class FastNVFP4Engine(nn.Module):
         self.attn_res_block_size = m.attn_res_block_size
         self.block_attention_types = list(m.block_attention_types)
 
-        # 3. Quantize merged tuned weights into NVFP4 and/or FP8 (freeing BF16 block weights per-block to keep peak VRAM low!)
+        # 3. Extract merged tuned weights into BF16, NVFP4, and/or FP8 (freeing redundant weights per-block to keep peak VRAM low!)
         self.tuned_weights_nvfp4: Optional[nn.ModuleDict] = None
         self.tuned_weights_fp8: Optional[nn.ModuleDict] = None
         if precision in ("nvfp4", "nvfp4_fp8"):
             self.tuned_weights_nvfp4 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
-        if precision in ("fp8", "nvfp4_fp8"):
+        if precision in ("fp8", "nvfp4_fp8", "bf16"):
             self.tuned_weights_fp8 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
 
+        second_fmt = "bf16" if precision == "bf16" else "fp8"
         for blk in m.blocks:
-            for fmt, target in (("nvfp4", self.tuned_weights_nvfp4), ("fp8", self.tuned_weights_fp8)):
+            for fmt, target in (("nvfp4", self.tuned_weights_nvfp4), (second_fmt, self.tuned_weights_fp8)):
                 if target is None:
                     continue
                 target["qkv_gate"].append(_make_weight(blk.attn.qkv, blk.attn.output_gate, fmt, nvfp4_backend))
@@ -448,6 +480,7 @@ class FastNVFP4Engine(nn.Module):
             self.fn_gate = torch.compile(_gate_vid_ref_fast, mode="default", dynamic=True)
             self.fn_silu_nvfp4 = torch.compile(_bias_silu_mul_pad_nvfp4, mode="default", dynamic=True)
             self.fn_silu_fp8 = torch.compile(_bias_silu_mul_pad_fp8, mode="default", dynamic=True)
+            self.fn_silu_bf16 = torch.compile(_bias_silu_mul_bf16, mode="default", dynamic=True)
             self.fn_pad_nvfp4 = torch.compile(_pad_and_nvfp4_gs, mode="default", dynamic=True)
             self.fn_pad_fp8 = torch.compile(_pad_and_fp8_quant, mode="default", dynamic=True)
             self.fn_lin_attn = torch.compile(_linear_attn_core, mode="default", dynamic=True)
@@ -460,6 +493,7 @@ class FastNVFP4Engine(nn.Module):
             self.fn_gate = _gate_vid_ref_fast
             self.fn_silu_nvfp4 = _bias_silu_mul_pad_nvfp4
             self.fn_silu_fp8 = _bias_silu_mul_pad_fp8
+            self.fn_silu_bf16 = _bias_silu_mul_bf16
             self.fn_pad_nvfp4 = _pad_and_nvfp4_gs
             self.fn_pad_fp8 = _pad_and_fp8_quant
             self.fn_lin_attn = _linear_attn_core
@@ -469,7 +503,20 @@ class FastNVFP4Engine(nn.Module):
             self.fn_attn_res = _attn_res_attend_fast
 
         self._rope_cache: Dict[tuple, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        self.to(dev)
+        if precision != "bf16":
+            self.to(dev)
+        else:
+            # Keep base_weights_fp8 on CPU for BF16 lossless mode; move everything else to GPU
+            self.omniref.to(dev)
+            if self.tuned_weights_fp8 is not None:
+                self.tuned_weights_fp8.to(dev)
+            if self.base_x_embedder_proj is not None:
+                self.base_x_embedder_proj.to(dev)
+            if self.base_beta_projs is not None:
+                self.base_beta_projs.to(dev)
+            if self.base_kv_linears is not None:
+                self.base_kv_linears.to(dev)
+        self._gpu_dev = dev
         torch.cuda.synchronize()
         print(
             f"[FastEngine] Ready in {time.perf_counter()-t0:.2f}s | precision={precision} | nvfp4={nvfp4_backend} | "
@@ -503,12 +550,15 @@ class FastNVFP4Engine(nn.Module):
         if not x2d.is_contiguous():
             x2d = x2d.contiguous()
         M = x2d.shape[0]
-        pad_m = (16 - (M % 16)) % 16
-        if isinstance(w, NVFP4Weight):
+        if isinstance(w, BF16Weight):
+            out = w.matmul_bf16(x2d, add_bias=add_bias)
+        elif isinstance(w, NVFP4Weight):
+            pad_m = (16 - (M % 16)) % 16
             x_in, x_gs = self.fn_pad_nvfp4(x2d, pad_m)
             x_fp4, x_sf = flashinfer.nvfp4_quantize(x_in, x_gs, backend="cute-dsl")
             out = w.matmul_quantized(x_fp4, x_sf, x_gs, M, add_bias=add_bias)
         else:
+            pad_m = (16 - (M % 16)) % 16
             x_fp8, x_scale = self.fn_pad_fp8(x2d, pad_m)
             out = w.matmul_fp8(x_fp8.contiguous(), x_scale, M, add_bias=add_bias)
         return out.reshape(*orig_shape[:-1], w.out_features)
@@ -544,7 +594,11 @@ class FastNVFP4Engine(nn.Module):
         f, h, w = x.shape[-3] // m.patch_size[0], x.shape[-2] // m.patch_size[1], x.shape[-1] // m.patch_size[2]
         m.f, m.h, m.w = f, h, w
 
-        vid_tokens = m.x_embedder(x)
+        if use_base and self.base_x_embedder_proj is not None:
+            # CRITICAL: Use clean pre-LoRA x_embedder.proj during Base Detail Handoff (avoids 2.5% patch mismatch!)
+            vid_tokens = self.base_x_embedder_proj(x).flatten(2).transpose(1, 2)
+        else:
+            vid_tokens = m.x_embedder(x)
         n_vid = vid_tokens.shape[1]
 
         ref_hw_list: List[Tuple[int, int]] = []
@@ -598,14 +652,24 @@ class FastNVFP4Engine(nn.Module):
             else:
                 teacache_state["accum"] = 0.0
 
-        # Select weight bank (0.00ms switch!)
+        # Select weight bank (auto-swaps CPU<->GPU once on handoff for low-VRAM lossless BF16 mode!)
         if use_base and self.base_weights_fp8 is not None:
+            if self.precision == "bf16" and next(self.base_weights_fp8.buffers()).device.type == "cpu":
+                if self.tuned_weights_fp8 is not None:
+                    self.tuned_weights_fp8.to("cpu")
+                torch.cuda.empty_cache()
+                self.base_weights_fp8.to(x.device)
             wdict = self.base_weights_fp8
             use_nvfp4_step = False
             beta_list = self.base_beta_projs
             kv_list = self.base_kv_linears
         else:
-            want_fp8 = (step_precision == "fp8") or (self.tuned_weights_nvfp4 is None)
+            if self.precision == "bf16" and self.tuned_weights_fp8 is not None and next(self.tuned_weights_fp8.buffers()).device.type == "cpu":
+                if self.base_weights_fp8 is not None:
+                    self.base_weights_fp8.to("cpu")
+                torch.cuda.empty_cache()
+                self.tuned_weights_fp8.to(x.device)
+            want_fp8 = (step_precision in ("fp8", "bf16")) or (self.tuned_weights_nvfp4 is None)
             if want_fp8 and self.tuned_weights_fp8 is not None:
                 wdict = self.tuned_weights_fp8
                 use_nvfp4_step = False
@@ -739,7 +803,10 @@ class FastNVFP4Engine(nn.Module):
                 mlp_in = self.fn_modulate(hidden_m, sv_m, scv_m, sr_m, scr_m, n_vid)
                 gu = self._fast_linear(mlp_gu_list[idx], mlp_in, add_bias=False)
                 gu2d = gu.reshape(-1, gu.shape[-1])
-                if use_nvfp4_step:
+                if isinstance(mlp_down_list[idx], BF16Weight):
+                    h_bf = self.fn_silu_bf16(gu2d, mlp_gu_list[idx].bias)
+                    mlp_out = mlp_down_list[idx].matmul_bf16(h_bf, add_bias=True).reshape(B, N, C)
+                elif use_nvfp4_step:
                     h_act, h_gs = self.fn_silu_nvfp4(gu2d, mlp_gu_list[idx].bias, pad_m)
                     h_fp4, h_sf = flashinfer.nvfp4_quantize(h_act, h_gs, backend="cute-dsl")
                     mlp_out = mlp_down_list[idx].matmul_quantized(h_fp4, h_sf, h_gs, B * N, add_bias=True).reshape(B, N, C)

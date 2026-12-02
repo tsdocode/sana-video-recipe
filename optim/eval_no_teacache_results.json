@@ -1,0 +1,46 @@
+[
+  {
+    "tag": "E0_bf16_50s_dual_exact",
+    "dit_s": 108.6,
+    "vae_s": 0.83,
+    "total_s": 109.43,
+    "arcface_mean": 0.159,
+    "arcface_max": 0.1847,
+    "sharp": 22.4,
+    "motion": 2.42,
+    "mp4": "/home/sang/work/no_tc_E0_bf16_50s_dual_exact.mp4"
+  },
+  {
+    "tag": "E1_fp8_50s_dual_noTC",
+    "dit_s": 49.46,
+    "vae_s": 1.02,
+    "total_s": 50.48,
+    "arcface_mean": 0.2125,
+    "arcface_max": 0.2593,
+    "sharp": 17.8,
+    "motion": 2.86,
+    "mp4": "/home/sang/work/no_tc_E1_fp8_50s_dual_noTC.mp4"
+  },
+  {
+    "tag": "E2_fp8_36s_dual_noTC",
+    "dit_s": 35.88,
+    "vae_s": 0.87,
+    "total_s": 36.75,
+    "arcface_mean": 0.1414,
+    "arcface_max": 0.192,
+    "sharp": 16.7,
+    "motion": 3.05,
+    "mp4": "/home/sang/work/no_tc_E2_fp8_36s_dual_noTC.mp4"
+  },
+  {
+    "tag": "E3_nvfp4fp8_36s_dual_noTC",
+    "dit_s": 29.33,
+    "vae_s": 1.02,
+    "total_s": 30.35,
+    "arcface_mean": 0.1177,
+    "arcface_max": 0.1704,
+    "sharp": 18.3,
+    "motion": 3.11,
+    "mp4": "/home/sang/work/no_tc_E3_nvfp4fp8_36s_dual_noTC.mp4"
+  }
+]
