@@ -1,0 +1,48 @@
+{
+  "hardware": "NVIDIA GeForce RTX 5090 (Blackwell sm_120, 32GB GDDR7, 400W cap)",
+  "software": "PyTorch 2.12.0+cu130, CUDA 13.0, Triton 3.7.0, FlashInfer 0.6.17",
+  "baseline_97f_s": 252.0,
+  "baseline_49f_s": 110.0,
+  "presets": {
+    "cinema": {
+      "precision": "fp8",
+      "steps": 24,
+      "cfg_mode": "2nfe",
+      "teacache_thresh": 0.0,
+      "handoff_sigma": 0.30,
+      "measured_97f_total_s": 31.33,
+      "measured_49f_total_s": 16.0,
+      "speedup_97f": 8.04,
+      "arcface_mean": 0.485,
+      "arcface_max": 0.543,
+      "notes": "Highest identity fidelity & BF16 visual parity; recommended for final hero shots & Multi-Ref."
+    },
+    "balanced": {
+      "precision": "nvfp4_fp8",
+      "nvfp4_backend": "cudnn",
+      "fp8_polish_sigma": 0.88,
+      "steps": 24,
+      "cfg_mode": "2nfe",
+      "teacache_thresh": 0.06,
+      "handoff_sigma": 0.30,
+      "estimated_97f_total_s": 20.5,
+      "estimated_49f_total_s": 10.5,
+      "notes": "50/50 Mixed-Step NVFP4(cudnn 570 TFLOPS) -> FP8 polish; eliminates 4-bit grain while cutting latency ~12x."
+    },
+    "turbo": {
+      "precision": "nvfp4_fp8",
+      "nvfp4_backend": "cudnn",
+      "fp8_polish_sigma": 0.88,
+      "steps": 24,
+      "cfg_mode": "2nfe",
+      "teacache_thresh": 0.14,
+      "handoff_sigma": 0.30,
+      "measured_97f_total_s": 13.26,
+      "measured_49f_total_s": 7.39,
+      "speedup_97f": 19.0,
+      "sharpness_97f": 96.4,
+      "sharpness_49f": 129.2,
+      "notes": "Beats MiniMax H3 15s speed on full 1280x736x97f@24fps (13.26s) and 49f (7.39s) with zero 4-bit skin grain."
+    }
+  }
+}

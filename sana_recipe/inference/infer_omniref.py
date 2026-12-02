@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Inference CLI for Single-Ref & Multi-Ref SANA-Video 2.0 5B (OmniRef V6 Recipe).
+"""Inference CLI for Single-Ref & Multi-Ref SANA-Video 2.0 5B (OmniRef V6 + Blackwell NVFP4/FP8 FastEngine).
 
 Examples:
-  # Single-Ref (person):
+  # Fast Cinema Single-Ref (Blackwell FP8, ~31s for 97f / ~16s for 49f):
   python -m sana_recipe.inference.infer_omniref \
     --ckpt /path/to/omniref_v6/step_0600 \
     --refs alice.jpg --ref-types face \
+    --preset cinema \
     --prompt "A cinematic 35mm shot of a young woman sipping iced coffee at a Saigon street cafe at golden hour..." \
     --output out_single.mp4
 
-  # Multi-Ref (2 people + prop):
+  # Turbo Single-Ref (Hybrid Blackwell NVFP4->FP8 + TeaCache, ~13.3s for 97f / ~7.4s for 49f!):
   python -m sana_recipe.inference.infer_omniref \
-    --ckpt /path/to/omniref_multi/step_1000 \
-    --refs alice.jpg bob.jpg guitar.png --ref-types face face object \
-    --prompt "A cinematic shot of a woman and a man sitting together in a cozy acoustic cafe playing a wooden guitar..." \
-    --output out_multi.mp4
+    --ckpt /path/to/omniref_v6/step_0600 \
+    --refs alice.jpg --ref-types face \
+    --preset turbo \
+    --prompt "..." \
+    --output out_turbo.mp4
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from diffusers import AutoencoderKLLTX2Video
 from insightface.app import FaceAnalysis
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from sana_recipe.inference.fast_engine import FastNVFP4Engine, fast_sample_dpm2m
 from sana_recipe.models import SanaVideo2OmniRef, load_sana_video2_base
 from sana_recipe.utils import (
     NEG_PROMPT,
@@ -40,6 +43,13 @@ from sana_recipe.utils import (
     resolve_paths,
     save_mp4_faststart,
 )
+
+PRESETS = {
+    "cinema": dict(precision="fp8", steps=24, cfg_mode="2nfe", teacache=0.0, fp8_polish_sigma=1.01),
+    "balanced": dict(precision="nvfp4_fp8", steps=24, cfg_mode="2nfe", teacache=0.06, fp8_polish_sigma=0.88),
+    "turbo": dict(precision="nvfp4_fp8", steps=24, cfg_mode="2nfe", teacache=0.14, fp8_polish_sigma=0.88),
+    "bf16_ref": dict(precision="bf16", steps=50, cfg_mode="dual", teacache=0.0, fp8_polish_sigma=1.01),
+}
 
 
 def main() -> None:
@@ -54,15 +64,28 @@ def main() -> None:
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--num-frames", type=int, default=97, help="Must satisfy (num_frames - 1) % 8 == 0")
     p.add_argument("--fps", type=int, default=24)
-    p.add_argument("--steps", type=int, default=50)
+    p.add_argument("--preset", type=str, default="cinema", choices=list(PRESETS.keys()), help="Speed/quality preset (default: cinema)")
+    p.add_argument("--precision", type=str, default=None, choices=["nvfp4_fp8", "fp8", "nvfp4", "bf16"])
+    p.add_argument("--steps", type=int, default=None)
+    p.add_argument("--cfg-mode", type=str, default=None, choices=["2nfe", "hybrid", "dual"])
+    p.add_argument("--teacache-thresh", type=float, default=None)
+    p.add_argument("--fp8-polish-sigma", type=float, default=None)
     p.add_argument("--flow-shift", type=float, default=7.0, help="Matches training shift (7.0 gives 3x more face-lock steps than 12.0)")
     p.add_argument("--cfg-txt", type=float, default=6.5)
     p.add_argument("--cfg-ref", type=float, default=4.4)
-    p.add_argument("--handoff-sigma", type=float, default=0.30, help="Base Detail Handoff for last 3-4 steps")
+    p.add_argument("--cfg-2nfe", type=float, default=5.5)
+    p.add_argument("--handoff-sigma", type=float, default=0.30, help="Base Detail Handoff for final crisp steps")
     p.add_argument("--id-scale", type=float, default=1.25)
     p.add_argument("--ref-size", type=int, default=512)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
+
+    preset_cfg = PRESETS[args.preset]
+    precision = args.precision or preset_cfg["precision"]
+    steps = args.steps or preset_cfg["steps"]
+    cfg_mode = args.cfg_mode or preset_cfg["cfg_mode"]
+    teacache = args.teacache_thresh if args.teacache_thresh is not None else preset_cfg["teacache"]
+    fp8_sigma = args.fp8_polish_sigma if args.fp8_polish_sigma is not None else preset_cfg["fp8_polish_sigma"]
 
     paths = resolve_paths()
     device = "cuda:0"
@@ -102,56 +125,90 @@ def main() -> None:
                 clean = preproc.process_face_bgr(bgr, face_bbox=None, out_size=args.ref_size)
         else:
             clean = preproc.process_object_or_scene_bgr(bgr, out_size=args.ref_size)
-        ref_lats.append(encode_ltx_vae(vae, preproc.bgr_to_vae_tensor(clean, device=device)).cpu())
+        ref_lats.append(encode_ltx_vae(vae, preproc.bgr_to_vae_tensor(clean, device=device)).to(device, torch.bfloat16))
 
     del preproc, app
-    vae.to("cpu")
     torch.cuda.empty_cache()
 
-    # 3) Load OmniRef model & sample with DPM-2M + Dual-CFG + Base Detail Handoff
+    # 3) Load OmniRef model
     base = load_sana_video2_base(ckpt_path=args.base_ckpt, device=device, dtype=torch.bfloat16, grad_checkpointing=False)
     model = SanaVideo2OmniRef(base).to(device=device, dtype=torch.bfloat16)
     model.load_checkpoint(args.ckpt)
     model.eval()
 
     lat_t, lat_h, lat_w = (args.num_frames - 1) // 8 + 1, args.height // 32, args.width // 32
-    sigmas = get_shifted_sigmas(args.steps, args.flow_shift, torch.device(device))
     cy_g, cm_g = cond_y.unsqueeze(0).to(device, torch.bfloat16), cond_m.unsqueeze(0).to(device, torch.int16)
     ny_g, nm_g = neg_y.unsqueeze(0).to(device, torch.bfloat16), neg_m.unsqueeze(0).to(device, torch.int16)
-    rl_g = [r.to(device) for r in ref_lats]
     femb_g = torch.from_numpy(np.stack(face_embs, axis=0)).unsqueeze(0).to(device, torch.bfloat16) if face_embs else None
 
-    z = torch.randn((1, 128, lat_t, lat_h, lat_w), device=device, dtype=torch.float32, generator=torch.Generator(device=device).manual_seed(args.seed))
-    prev_v = prev_dt = None
-    with torch.inference_mode():
-        for si in range(args.steps):
-            sc, sn = sigmas[si], sigmas[si + 1]
-            dt = sn - sc
-            ts = (sc * 1000.0).view(1)
-            z_bf = z.to(torch.bfloat16)
-            if args.handoff_sigma > 0.0 and float(sc.item()) <= args.handoff_sigma:
-                with model.base.disable_adapter():
+    if precision == "bf16":
+        vae.to("cpu")
+        torch.cuda.empty_cache()
+        sigmas = get_shifted_sigmas(steps, args.flow_shift, torch.device(device))
+        z = torch.randn((1, 128, lat_t, lat_h, lat_w), device=device, dtype=torch.float32, generator=torch.Generator(device=device).manual_seed(args.seed))
+        prev_v = prev_dt = None
+        with torch.inference_mode():
+            for si in range(steps):
+                sc, sn = sigmas[si], sigmas[si + 1]
+                dt = sn - sc
+                ts = (sc * 1000.0).view(1)
+                z_bf = z.to(torch.bfloat16)
+                if args.handoff_sigma > 0.0 and float(sc.item()) <= args.handoff_sigma:
+                    with model.base.disable_adapter():
+                        v_u = model(z_bf, ts, ny_g, mask=nm_g).float()
+                        v_t = model(z_bf, ts, cy_g, mask=cm_g).float()
+                    v = v_u + args.cfg_txt * (v_t - v_u)
+                    prev_v = None
+                else:
                     v_u = model(z_bf, ts, ny_g, mask=nm_g).float()
                     v_t = model(z_bf, ts, cy_g, mask=cm_g).float()
-                v = v_u + args.cfg_txt * (v_t - v_u)
-                prev_v = None
-            else:
-                v_u = model(z_bf, ts, ny_g, mask=nm_g).float()
-                v_t = model(z_bf, ts, cy_g, mask=cm_g).float()
-                v_f = model(z_bf, ts, cy_g, mask=cm_g, ref_latents=rl_g, face_embs=femb_g, id_scale=args.id_scale).float()
-                v = v_u + args.cfg_txt * (v_t - v_u) + args.cfg_ref * (v_f - v_t)
+                    v_f = model(z_bf, ts, cy_g, mask=cm_g, ref_latents=ref_lats, face_embs=femb_g, id_scale=args.id_scale).float()
+                    v = v_u + args.cfg_txt * (v_t - v_u) + args.cfg_ref * (v_f - v_t)
 
-            if prev_v is not None:
-                r = (dt / prev_dt).clamp(0.1, 2.5)
-                v_step = (1.0 + 0.5 * r) * v - 0.5 * r * prev_v
-            else:
-                v_step = v
-            z = z + dt * v_step
-            prev_v, prev_dt = v, dt
+                if prev_v is not None:
+                    r = (dt / prev_dt).clamp(0.1, 2.5)
+                    v_step = (1.0 + 0.5 * r) * v - 0.5 * r * prev_v
+                else:
+                    v_step = v
+                z = z + dt * v_step
+                prev_v, prev_dt = v, dt
+        del model, base
+        torch.cuda.empty_cache()
+        vae.to(device)
+    else:
+        # Fast Blackwell sm_120 NVFP4 / FP8 Engine (keeps VAE resident in VRAM — total ~12-14 GB!)
+        engine = FastNVFP4Engine(
+            model,
+            precision=precision,
+            compile_kernels=True,
+            enable_base_handoff=(args.handoff_sigma > 0.0),
+            free_bf16_block_weights=True,
+            nvfp4_backend="cudnn",
+        )
+        z, stats = fast_sample_dpm2m(
+            engine,
+            lat_shape=(1, 128, lat_t, lat_h, lat_w),
+            y_pos=cy_g,
+            m_pos=cm_g,
+            y_neg=ny_g,
+            m_neg=nm_g,
+            ref_latents=ref_lats,
+            face_embs=femb_g,
+            steps=steps,
+            flow_shift=args.flow_shift,
+            cfg_mode=cfg_mode,
+            cfg_text=args.cfg_txt,
+            cfg_id=args.cfg_ref,
+            cfg_2nfe=args.cfg_2nfe,
+            id_scale=args.id_scale,
+            handoff_sigma=args.handoff_sigma,
+            fp8_polish_sigma=fp8_sigma,
+            teacache_thresh=teacache,
+            seed=args.seed,
+            device=torch.device(device),
+        )
+        print(f"[FastEngine Stats] {stats}", flush=True)
 
-    del model, base
-    torch.cuda.empty_cache()
-    vae.to(device)
     vid = decode_ltx_vae(vae, z.to(torch.bfloat16))
     save_mp4_faststart(vid, args.output, fps=args.fps)
     print(f"=== DONE in {time.perf_counter()-t0:.1f}s -> {args.output} ({vid.shape}) ===", flush=True)

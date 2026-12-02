@@ -43,7 +43,15 @@ def build_omniref_rope(
     device: torch.device,
     t_gap: int = 1,
 ) -> torch.Tensor:
-    """Negative temporal 3D RoPE: video t=0..F-1, ref k gets t = -t_gap*(k+1) via .conj()."""
+    """Spatially-Separated Negative Temporal 3D RoPE for Single-Ref & Multi-Ref.
+
+    - Video tokens: t = 0..F-1, h = 0..H-1, w = 0..W-1
+    - Ref 0 (Single-Ref or Multi-Ref Left):  t = -1, h = 0..rh-1, w = 0..rw-1  (100% exact Track 1 parity!)
+    - Ref 1 (Multi-Ref Right):               t = -1, h = 0..rh-1, w = (W-rw)..W-1
+      -> Equal t=-1 attention strength as Ref 0 + 100% left/right spatial separation (stops same-gender face cloning!)
+    - Ref 2 (Multi-Ref Center / Object):     t = -2, h = 0..rh-1, w = (W-rw)//2..
+    - Ref k >= 3:                            t = -(k), h = 0..rh-1, w = 0..rw-1
+    """
     ppf, pph, ppw = vid_fhw
     rope_module.freqs = rope_module.freqs.to(device)
     freqs_f_tbl, freqs_h_tbl, freqs_w_tbl = rope_module.freqs.split_with_sizes(
@@ -61,10 +69,18 @@ def build_omniref_rope(
     parts = [torch.cat([vf, vh, vw], dim=-1).reshape(1, 1, ppf * pph * ppw, -1)]
 
     for k, (rh, rw) in enumerate(ref_hw_list):
-        t_idx = min(t_gap * (k + 1), freqs_f_tbl.shape[0] - 1)
+        if k == 0:
+            t_idx, h0, w0 = min(t_gap, freqs_f_tbl.shape[0] - 1), 0, 0
+        elif k == 1:
+            # Right-side native grid at SAME t=-1 -> equal strength to Ref 0 & zero left/right bleed!
+            t_idx, h0, w0 = min(t_gap, freqs_f_tbl.shape[0] - 1), 0, max(0, ppw - rw)
+        elif k == 2:
+            t_idx, h0, w0 = min(t_gap * 2, freqs_f_tbl.shape[0] - 1), 0, max(0, (ppw - rw) // 2)
+        else:
+            t_idx, h0, w0 = min(t_gap * k, freqs_f_tbl.shape[0] - 1), max(0, pph - rh), max(0, ppw - rw)
         rf = freqs_f_tbl[t_idx].conj().view(1, 1, 1, -1).expand(1, rh, rw, -1)
-        rh_f = freqs_h_tbl[:rh].view(1, rh, 1, -1).expand(1, rh, rw, -1)
-        rw_f = freqs_w_tbl[:rw].view(1, 1, rw, -1).expand(1, rh, rw, -1)
+        rh_f = freqs_h_tbl[h0 : h0 + rh].view(1, rh, 1, -1).expand(1, rh, rw, -1)
+        rw_f = freqs_w_tbl[w0 : w0 + rw].view(1, 1, rw, -1).expand(1, rh, rw, -1)
         parts.append(torch.cat([rf, rh_f, rw_f], dim=-1).reshape(1, 1, rh * rw, -1))
 
     return torch.cat(parts, dim=2)

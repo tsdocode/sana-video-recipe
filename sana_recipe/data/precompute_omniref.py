@@ -155,8 +155,8 @@ def main() -> None:
     tokenizer.padding_side = "right"
     text_encoder = AutoModelForCausalLM.from_pretrained(paths.gemma_dir, torch_dtype=torch.bfloat16).get_decoder().to(device).eval()
     preproc = ReferencePreprocessor(device=device, load_face_parser=True)
-    app = FaceAnalysis(name="buffalo_l", root=paths.insightface_root, providers=["CPUExecutionProvider"])
-    app.prepare(ctx_id=-1, det_size=(640, 640))
+    app = FaceAnalysis(name="buffalo_l", root=paths.insightface_root, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+    app.prepare(ctx_id=0, det_size=(640, 640))
 
     special_path = out_dir / "_special_text.pt"
     if not special_path.exists():
@@ -220,10 +220,16 @@ def main() -> None:
             f0_bgr = cv2.cvtColor(clip[0], cv2.COLOR_RGB2BGR)
             if face_embs_np:
                 target_faces_f0, m0 = match_target_faces(app, f0_bgr, face_embs_np)
+                _, m_mid = match_target_faces(app, cv2.cvtColor(clip[len(clip) // 2], cv2.COLOR_RGB2BGR), face_embs_np)
+                _, m_end = match_target_faces(app, cv2.cvtColor(clip[-1], cv2.COLOR_RGB2BGR), face_embs_np)
                 f_lat = vid_lat.shape[1]
                 masks = []
-                for fi in np.linspace(0, len(clip) - 1, f_lat).round().astype(int):
-                    _, mf = match_target_faces(app, cv2.cvtColor(clip[fi], cv2.COLOR_RGB2BGR), face_embs_np)
+                for li in range(f_lat):
+                    frac = li / max(1, f_lat - 1)
+                    if frac <= 0.5:
+                        mf = np.maximum(m0, m_mid) if frac > 0.15 else m0
+                    else:
+                        mf = np.maximum(m_mid, m_end) if frac < 0.85 else m_end
                     masks.append(mf)
                 face_mask_vid = torch.from_numpy(np.stack(masks, axis=0)).unsqueeze(0).to(torch.float16)
         else:

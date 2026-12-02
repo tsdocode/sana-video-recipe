@@ -1,0 +1,56 @@
+[
+  {
+    "lever": "L0_baseline_eager",
+    "median_ms": 3092.2,
+    "speedup_vs_L0": 1.0,
+    "rel_l2": 0.0,
+    "cos_sim": 1.0,
+    "max_abs": 0.0,
+    "note": "unmerged LoRA + fp32_attn + fp64 RoPE"
+  },
+  {
+    "lever": "L1_tf32_f32rope",
+    "median_ms": 2915.3,
+    "speedup_vs_L0": 1.06,
+    "rel_l2": 0.01157,
+    "cos_sim": 0.999933,
+    "max_abs": 0.1016,
+    "note": "allow_tf32 + float32 RoPE"
+  },
+  {
+    "lever": "L2_bf16_softmax",
+    "median_ms": 2294.3,
+    "speedup_vs_L0": 1.35,
+    "rel_l2": 0.01156,
+    "cos_sim": 0.999933,
+    "max_abs": 0.0938,
+    "note": "8 Softmax -> BF16 Flash SDPA"
+  },
+  {
+    "lever": "L3_merge_lora",
+    "median_ms": 1755.7,
+    "speedup_vs_L0": 1.76,
+    "rel_l2": 0.01268,
+    "cos_sim": 0.99992,
+    "max_abs": 0.0938,
+    "note": "merge_and_unload() eliminates ~450 LoRA ops"
+  },
+  {
+    "lever": "L5_fp8_blackwell",
+    "median_ms": 1776.4,
+    "speedup_vs_L0": 1.74,
+    "rel_l2": 0.04088,
+    "cos_sim": 0.999174,
+    "max_abs": 0.2344,
+    "note": "FP8DynamicLinear on 288 block linears"
+  },
+  {
+    "lever": "L6_fp8_compiled",
+    "median_ms": 1285.1,
+    "speedup_vs_L0": 2.41,
+    "rel_l2": 0.04071,
+    "cos_sim": 0.999181,
+    "max_abs": 0.2188,
+    "note": "FP8 + SageAttn + torch.compile(MLP+LinAttn)"
+  }
+]

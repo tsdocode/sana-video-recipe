@@ -213,13 +213,25 @@ def main() -> None:
 
             if not is_uncond:
                 all_refs = list(s["cached_ref_lats"])
+                perm = list(range(len(all_refs)))
                 if args.multi_ref and len(all_refs) > 1:
-                    random.shuffle(all_refs)
-                    # Random per-slot dropout (keep between 1 and min(len, max_refs))
-                    k_keep = random.randint(1, min(len(all_refs), args.max_refs))
-                    picked = all_refs[:k_keep]
+                    # Align visual ref slots left-to-right with target_faces x_center so Slot 0 (left RoPE w=0..15)
+                    # matches the left person and Slot 1 (right RoPE w=24..39) matches the right person!
+                    if target_faces and len(target_faces) == len(all_refs) and all(tf.get("bbox") is not None for tf in target_faces):
+                        xs = [0.5 * (float(tf["bbox"][0]) + float(tf["bbox"][2])) for tf in target_faces]
+                        perm = sorted(range(len(all_refs)), key=lambda i: xs[i])
+                    k_keep = min(len(all_refs), args.max_refs) if random.random() < 0.90 else random.randint(1, min(len(all_refs), args.max_refs))
+                    perm = perm[:k_keep]
+                    picked = [all_refs[i] for i in perm]
                 else:
-                    picked = [random.choice(all_refs)]
+                    idx0 = random.randrange(len(all_refs))
+                    perm = [idx0]
+                    picked = [all_refs[idx0]]
+
+                # Keep face_embs permutation synced with visual refs when M == len(all_refs)
+                femb_use = raw_femb
+                if femb_use is not None and femb_use.ndim == 2 and femb_use.shape[0] == len(all_refs):
+                    femb_use = femb_use[perm]
 
                 prepared = []
                 for rl in picked:
@@ -229,13 +241,13 @@ def main() -> None:
                         rl_g = (rl_g.float() * gain + random.uniform(-args.ref_jitter, args.ref_jitter)).to(torch.bfloat16)
                     prepared.append(rl_g)
 
-                if r_draw < args.uncond_drop_prob + 0.15 and raw_femb is not None:
-                    femb = raw_femb.unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-                elif r_draw < args.uncond_drop_prob + 0.30:
+                if r_draw < args.uncond_drop_prob + 0.14 and femb_use is not None:
+                    femb = femb_use.unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+                elif r_draw < args.uncond_drop_prob + 0.28:
                     ref_list = prepared
                 else:
                     ref_list = prepared
-                    femb = raw_femb.unsqueeze(0).to(device=device, dtype=torch.bfloat16) if raw_femb is not None else None
+                    femb = femb_use.unsqueeze(0).to(device=device, dtype=torch.bfloat16) if femb_use is not None else None
 
             v_pred = model(x_t, timestep, y, mask=mask, ref_latents=ref_list, face_embs=femb, id_scale=1.0).float()
             fm = fmask.unsqueeze(0).to(device=device, dtype=torch.float32) if fmask is not None else None

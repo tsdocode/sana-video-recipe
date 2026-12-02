@@ -111,3 +111,24 @@ python -m sana_recipe.inference.infer_vn_video \
 
 ### Composing Vietnamese Video + Omni-Ref / Multi-Ref
 Train Track 3 first and export `--export-merged checkpoints/sana2_vn_merged_base.pth`, then pass `--base-ckpt checkpoints/sana2_vn_merged_base.pth` to `train_omniref.py` and `infer_omniref.py` to place any reference actor(s) & props inside authentic Vietnamese scenes.
+
+---
+
+## Fast Blackwell (`sm_120`) NVFP4 & FP8 Inference Engine
+
+`sana_recipe/inference/fast_engine.py` accelerates SANA-Video 2.0 5B OmniRef by **`8× – 19×`** on RTX 5090 (`3,092 ms → 386 ms/NFE` in NVFP4 / `612 ms/NFE` in FP8) via fused SwiGLU `gate+up` & Attention `qkv+gate`, shared Cross-Attention/FaceID Q & Proj (`-64` GEMMs), cached BlockAttnRes, zero-latency Base Detail Handoff, safe `@torch.compile`, and TeaCache. See [optim/PLAN.md](optim/PLAN.md) for the full benchmark ledger.
+
+| Preset (`--preset`) | Precision & Schedule | `1280×736 × 97f` | `1280×736 × 49f` | Speedup | Best For |
+|---|---|---:|---:|---:|---|
+| `bf16_ref` (Baseline) | Eager BF16, 50s Dual-CFG | `252.0 s` | `110.0 s` | `1.0×` | Exact reference |
+| **`cinema`** *(default)* | Fused **FP8 E4M3**, 24s 2-NFE | **`31.3 s`** | **`16.0 s`** | **`8.0×`** | Max identity (`ArcFace 0.485/0.543`), hero shots, Multi-Ref |
+| **`balanced`** | Hybrid **NVFP4 (`cudnn`) → FP8** (`σ≤0.88`), TeaCache `0.06` | **`~20.5 s`** | **`~10.5 s`** | **`~12×`** | Fast clean iteration with native Blackwell NVFP4 |
+| **`turbo`** | Hybrid **NVFP4 (`cudnn`) → FP8** (`σ≤0.88`), TeaCache `0.14` | **`13.3 s`** | **`7.4 s`** | **`19.0×`** | Ultra-fast 720p drafts (`13.3s` for 4s @ 24fps!) |
+
+```bash
+# Cinema preset (31.3s for 97f, 16s for 49f)
+python -m sana_recipe.inference.infer_omniref --ckpt ... --refs face.jpg --preset cinema --prompt "..." --output out.mp4
+
+# Turbo preset (13.3s for 97f, 7.4s for 49f — Hybrid Blackwell NVFP4 -> FP8 + TeaCache!)
+python -m sana_recipe.inference.infer_omniref --ckpt ... --refs face.jpg --preset turbo --prompt "..." --output out_turbo.mp4
+```
