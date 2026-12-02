@@ -116,14 +116,49 @@ class FP8Weight(nn.Module):
         return out
 
 
-class MXFP8Weight(nn.Module):
-    """Pre-quantized Blackwell sm_120 Native MXFP8 weight (group=32 micro-scales, 468.7 TFLOPS via cuDNN)."""
+def _make_hadamard32(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    h = torch.tensor([[1.0]], device=device, dtype=dtype)
+    while h.shape[0] < 32:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return (h / (32.0 ** 0.5)).contiguous()
 
-    def __init__(self, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> None:
+
+def _scale_and_h32_pad(x2d: torch.Tensor, inv_s: Optional[torch.Tensor], h32: Optional[torch.Tensor], pad_m: int) -> torch.Tensor:
+    xi = x2d * inv_s if inv_s is not None else x2d
+    if h32 is not None:
+        xi = (xi.reshape(-1, 32) @ h32).reshape(x2d.shape)
+    if pad_m:
+        xi = F.pad(xi, (0, 0, 0, pad_m))
+    return xi
+
+
+class MXFP8Weight(nn.Module):
+    """Pre-quantized Blackwell sm_120 Native MXFP8 weight (group=32, 468.7 TFLOPS) with optional SmoothQuant + H_32."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        smooth_s: Optional[torch.Tensor] = None,
+        use_hadamard32: bool = False,
+    ) -> None:
         super().__init__()
         self.out_features, self.in_features = weight.shape
         dev = weight.device
-        w_bf16 = weight.detach().to(torch.bfloat16).contiguous()
+        wf = weight.detach().to(torch.float32)
+        if smooth_s is not None:
+            s = smooth_s.to(dev, torch.float32)
+            wf = wf * s.unsqueeze(0)
+            self.register_buffer("inv_s", (1.0 / s).to(torch.bfloat16).contiguous())
+        else:
+            self.inv_s = None
+        if use_hadamard32:
+            h32_f = _make_hadamard32(dev, torch.float32)
+            wf = (wf.reshape(-1, 32) @ h32_f).reshape(wf.shape)
+            self.register_buffer("h32", h32_f.to(torch.bfloat16).contiguous())
+        else:
+            self.h32 = None
+        w_bf16 = wf.to(torch.bfloat16).contiguous()
         wq, wsf = flashinfer.mxfp8_quantize(w_bf16, backend="cute-dsl")
         self.register_buffer("wq_t", wq.t())
         self.register_buffer("wsf_t", wsf.t())
@@ -132,11 +167,17 @@ class MXFP8Weight(nn.Module):
         else:
             self.bias = None
 
-    def matmul_mxfp8(self, x2d: torch.Tensor, add_bias: bool = True) -> torch.Tensor:
+    def matmul_mxfp8(self, x2d: torch.Tensor, add_bias: bool = True, prep_fn=None) -> torch.Tensor:
         M = x2d.shape[0]
         pad_m = (32 - (M % 32)) % 32
-        x_in = F.pad(x2d, (0, 0, 0, pad_m)) if pad_m else x2d
-        xq, xsf = flashinfer.mxfp8_quantize(x_in, backend="cute-dsl")
+        if self.inv_s is not None or self.h32 is not None or pad_m:
+            if prep_fn is not None:
+                x_in = prep_fn(x2d, self.inv_s, self.h32, pad_m)
+            else:
+                x_in = _scale_and_h32_pad(x2d, self.inv_s, self.h32, pad_m)
+        else:
+            x_in = x2d
+        xq, xsf = flashinfer.mxfp8_quantize(x_in.contiguous(), backend="cute-dsl")
         out = flashinfer.mm_mxfp8(xq, self.wq_t, xsf, self.wsf_t, out_dtype=torch.bfloat16, backend="cudnn")
         if pad_m:
             out = out[:M]
@@ -162,7 +203,12 @@ class BF16Weight(nn.Module):
 
 
 def _make_weight(
-    lin_a: nn.Linear, lin_b: Optional[nn.Linear], fmt: str, nvfp4_backend: str = "cudnn"
+    lin_a: nn.Linear,
+    lin_b: Optional[nn.Linear],
+    fmt: str,
+    nvfp4_backend: str = "cudnn",
+    smooth_s: Optional[torch.Tensor] = None,
+    use_hadamard32: bool = False,
 ) -> nn.Module:
     if lin_b is not None:
         w = torch.cat([lin_a.weight.detach(), lin_b.weight.detach()], dim=0)
@@ -178,7 +224,7 @@ def _make_weight(
     if fmt == "nvfp4":
         return NVFP4Weight(w, b, backend=nvfp4_backend)
     if fmt == "mxfp8":
-        return MXFP8Weight(w, b)
+        return MXFP8Weight(w, b, smooth_s=smooth_s, use_hadamard32=use_hadamard32)
     if fmt == "bf16":
         return BF16Weight(w, b)
     return FP8Weight(w, b)
@@ -416,22 +462,41 @@ class FastNVFP4Engine(nn.Module):
     def __init__(
         self,
         omniref: SanaVideo2OmniRef,
-        precision: str = "nvfp4_fp8",  # "nvfp4_fp8" (recommended), "fp8", or "nvfp4"
+        precision: str = "nvfp4_fp8",  # "mxfp8_hq", "mxfp8", "bf16", "nvfp4_fp8", "fp8", or "nvfp4"
         compile_kernels: bool = True,
         enable_base_handoff: bool = True,
         free_bf16_block_weights: bool = True,
         nvfp4_backend: str = "cudnn",
+        calib_path: Optional[str] = None,
+        smooth_alpha: float = 0.70,
+        use_hadamard32: bool = False,
     ) -> None:
         super().__init__()
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        # CRITICAL: prevent silent fallback to eager when running both 97f & 49f or multiple AttnRes depths!
         torch._dynamo.config.cache_size_limit = 64
         torch._dynamo.config.accumulated_cache_size_limit = 256
 
         self.omniref = omniref
         self.precision = precision
         self.nvfp4_backend = nvfp4_backend
+
+        # Load optional SmoothQuant calibration stats (act_max per layer)
+        calib_act_max: Optional[Dict[str, torch.Tensor]] = None
+        if calib_path is not None and len(str(calib_path)) > 0:
+            raw_c = torch.load(calib_path, map_location="cpu", weights_only=True)
+            calib_act_max = raw_c.get("act_max", None)
+
+        def _get_smooth_s(key: str, lin_a: nn.Linear, lin_b: Optional[nn.Linear] = None) -> Optional[torch.Tensor]:
+            if calib_act_max is None or key not in calib_act_max:
+                return None
+            xmax = calib_act_max[key].float().clamp(min=1e-4)
+            if lin_b is not None:
+                w = torch.cat([lin_a.weight.detach(), lin_b.weight.detach()], dim=0)
+            else:
+                w = lin_a.weight.detach()
+            wmax = w.float().abs().amax(dim=0).cpu().clamp(min=1e-4)
+            return (xmax.pow(smooth_alpha) / wmax.pow(1.0 - smooth_alpha)).clamp(min=1e-2, max=1e2)
 
         t0 = time.perf_counter()
         dev = next(omniref.parameters()).device
@@ -459,13 +524,31 @@ class FastNVFP4Engine(nn.Module):
                         bt = m_raw.block_attention_types[idx]
                         sens_blk = (bt == "softmax") or (idx < 2) or (idx >= len(m_raw.blocks) - 2)
                         f_main = "bf16" if sens_blk else "mxfp8"
-                        self.base_weights_fp8["qkv_gate"].append(_make_weight(_base_lin(blk.attn.qkv), _base_lin(blk.attn.output_gate), f_main, nvfp4_backend))
-                        self.base_weights_fp8["attn_proj"].append(_make_weight(_base_lin(blk.attn.proj), None, f_main, nvfp4_backend))
+                        la_qkv, la_og = _base_lin(blk.attn.qkv), _base_lin(blk.attn.output_gate)
+                        la_ap = _base_lin(blk.attn.proj)
+                        la_gu, la_up = _base_lin(blk.mlp.gate_proj), _base_lin(blk.mlp.up_proj)
+                        la_md = _base_lin(blk.mlp.down_proj)
+                        self.base_weights_fp8["qkv_gate"].append(_make_weight(la_qkv, la_og, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.qkv_gate", la_qkv, la_og), use_hadamard32))
+                        self.base_weights_fp8["attn_proj"].append(_make_weight(la_ap, None, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.attn_proj", la_ap), use_hadamard32))
                         self.base_weights_fp8["cross_q"].append(_make_weight(_base_lin(blk.cross_attn.q_linear), None, "bf16", nvfp4_backend))
                         self.base_weights_fp8["cross_proj"].append(_make_weight(_base_lin(blk.cross_attn.proj), None, "bf16", nvfp4_backend))
-                        self.base_weights_fp8["mlp_gu"].append(_make_weight(_base_lin(blk.mlp.gate_proj), _base_lin(blk.mlp.up_proj), f_main, nvfp4_backend))
-                        self.base_weights_fp8["mlp_down"].append(_make_weight(_base_lin(blk.mlp.down_proj), None, f_main, nvfp4_backend))
+                        self.base_weights_fp8["mlp_gu"].append(_make_weight(la_gu, la_up, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.mlp_gu", la_gu, la_up), use_hadamard32))
+                        self.base_weights_fp8["mlp_down"].append(_make_weight(la_md, None, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.mlp_down", la_md), use_hadamard32))
                     self.base_weights_fp8.to("cpu")
+                elif precision == "mxfp8":
+                    self.base_weights_fp8 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
+                    for idx, blk in enumerate(m_raw.blocks):
+                        la_qkv, la_og = _base_lin(blk.attn.qkv), _base_lin(blk.attn.output_gate)
+                        la_ap = _base_lin(blk.attn.proj)
+                        la_cq, la_cp = _base_lin(blk.cross_attn.q_linear), _base_lin(blk.cross_attn.proj)
+                        la_gu, la_up = _base_lin(blk.mlp.gate_proj), _base_lin(blk.mlp.up_proj)
+                        la_md = _base_lin(blk.mlp.down_proj)
+                        self.base_weights_fp8["qkv_gate"].append(_make_weight(la_qkv, la_og, "mxfp8", nvfp4_backend, _get_smooth_s(f"b{idx}.qkv_gate", la_qkv, la_og), use_hadamard32))
+                        self.base_weights_fp8["attn_proj"].append(_make_weight(la_ap, None, "mxfp8", nvfp4_backend, _get_smooth_s(f"b{idx}.attn_proj", la_ap), use_hadamard32))
+                        self.base_weights_fp8["cross_q"].append(_make_weight(la_cq, None, "mxfp8", nvfp4_backend, _get_smooth_s(f"b{idx}.cross_q", la_cq), use_hadamard32))
+                        self.base_weights_fp8["cross_proj"].append(_make_weight(la_cp, None, "mxfp8", nvfp4_backend, _get_smooth_s(f"b{idx}.cross_proj", la_cp), use_hadamard32))
+                        self.base_weights_fp8["mlp_gu"].append(_make_weight(la_gu, la_up, "mxfp8", nvfp4_backend, _get_smooth_s(f"b{idx}.mlp_gu", la_gu, la_up), use_hadamard32))
+                        self.base_weights_fp8["mlp_down"].append(_make_weight(la_md, None, "mxfp8", nvfp4_backend, _get_smooth_s(f"b{idx}.mlp_down", la_md), use_hadamard32))
                 else:
                     self.base_weights_fp8 = _extract_block_weights(m_raw, fmt=base_fmt, use_peft_base=True)
                     if base_fmt == "bf16":
@@ -522,12 +605,12 @@ class FastNVFP4Engine(nn.Module):
                 self.tuned_weights_nvfp4["mlp_gu"].append(_make_weight(blk.mlp.gate_proj, blk.mlp.up_proj, "nvfp4", nvfp4_backend))
                 self.tuned_weights_nvfp4["mlp_down"].append(_make_weight(blk.mlp.down_proj, None, "nvfp4", nvfp4_backend))
             if self.tuned_weights_fp8 is not None:
-                self.tuned_weights_fp8["qkv_gate"].append(_make_weight(blk.attn.qkv, blk.attn.output_gate, f_main, nvfp4_backend))
-                self.tuned_weights_fp8["attn_proj"].append(_make_weight(blk.attn.proj, None, f_main, nvfp4_backend))
-                self.tuned_weights_fp8["cross_q"].append(_make_weight(blk.cross_attn.q_linear, None, f_cross, nvfp4_backend))
-                self.tuned_weights_fp8["cross_proj"].append(_make_weight(blk.cross_attn.proj, None, f_cross, nvfp4_backend))
-                self.tuned_weights_fp8["mlp_gu"].append(_make_weight(blk.mlp.gate_proj, blk.mlp.up_proj, f_main, nvfp4_backend))
-                self.tuned_weights_fp8["mlp_down"].append(_make_weight(blk.mlp.down_proj, None, f_main, nvfp4_backend))
+                self.tuned_weights_fp8["qkv_gate"].append(_make_weight(blk.attn.qkv, blk.attn.output_gate, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.qkv_gate", blk.attn.qkv, blk.attn.output_gate), use_hadamard32))
+                self.tuned_weights_fp8["attn_proj"].append(_make_weight(blk.attn.proj, None, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.attn_proj", blk.attn.proj), use_hadamard32))
+                self.tuned_weights_fp8["cross_q"].append(_make_weight(blk.cross_attn.q_linear, None, f_cross, nvfp4_backend, _get_smooth_s(f"b{idx}.cross_q", blk.cross_attn.q_linear), use_hadamard32))
+                self.tuned_weights_fp8["cross_proj"].append(_make_weight(blk.cross_attn.proj, None, f_cross, nvfp4_backend, _get_smooth_s(f"b{idx}.cross_proj", blk.cross_attn.proj), use_hadamard32))
+                self.tuned_weights_fp8["mlp_gu"].append(_make_weight(blk.mlp.gate_proj, blk.mlp.up_proj, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.mlp_gu", blk.mlp.gate_proj, blk.mlp.up_proj), use_hadamard32))
+                self.tuned_weights_fp8["mlp_down"].append(_make_weight(blk.mlp.down_proj, None, f_main, nvfp4_backend, _get_smooth_s(f"b{idx}.mlp_down", blk.mlp.down_proj), use_hadamard32))
             if free_bf16_block_weights:
                 blk.attn.qkv = nn.Identity()
                 blk.attn.output_gate = nn.Identity()
@@ -554,6 +637,7 @@ class FastNVFP4Engine(nn.Module):
             self.fn_soft_post = torch.compile(_softmax_attn_post, mode="default", dynamic=True)
             self.fn_rms_last = torch.compile(_rms_norm_last, mode="default", dynamic=True)
             self.fn_attn_res = torch.compile(_attn_res_attend_fast, mode="default", dynamic=True)
+            self.fn_mxfp8_prep = torch.compile(_scale_and_h32_pad, mode="default", dynamic=True)
         else:
             self.fn_modulate = _modulate_vid_ref_fast
             self.fn_gate = _gate_vid_ref_fast
@@ -567,6 +651,7 @@ class FastNVFP4Engine(nn.Module):
             self.fn_soft_post = _softmax_attn_post
             self.fn_rms_last = _rms_norm_last
             self.fn_attn_res = _attn_res_attend_fast
+            self.fn_mxfp8_prep = _scale_and_h32_pad
 
         self._rope_cache: Dict[tuple, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._offload_base = precision in ("bf16", "mxfp8_hq")
@@ -619,7 +704,7 @@ class FastNVFP4Engine(nn.Module):
         if isinstance(w, BF16Weight):
             out = w.matmul_bf16(x2d, add_bias=add_bias)
         elif isinstance(w, MXFP8Weight):
-            out = w.matmul_mxfp8(x2d, add_bias=add_bias)
+            out = w.matmul_mxfp8(x2d, add_bias=add_bias, prep_fn=self.fn_mxfp8_prep)
         elif isinstance(w, NVFP4Weight):
             pad_m = (16 - (M % 16)) % 16
             x_in, x_gs = self.fn_pad_nvfp4(x2d, pad_m)
@@ -876,7 +961,7 @@ class FastNVFP4Engine(nn.Module):
                     mlp_out = mlp_down_list[idx].matmul_bf16(h_bf, add_bias=True).reshape(B, N, C)
                 elif isinstance(mlp_down_list[idx], MXFP8Weight):
                     h_bf = self.fn_silu_bf16(gu2d, mlp_gu_list[idx].bias)
-                    mlp_out = mlp_down_list[idx].matmul_mxfp8(h_bf, add_bias=True).reshape(B, N, C)
+                    mlp_out = mlp_down_list[idx].matmul_mxfp8(h_bf, add_bias=True, prep_fn=self.fn_mxfp8_prep).reshape(B, N, C)
                 elif use_nvfp4_step:
                     h_act, h_gs = self.fn_silu_nvfp4(gu2d, mlp_gu_list[idx].bias, pad_m)
                     h_fp4, h_sf = flashinfer.nvfp4_quantize(h_act, h_gs, backend="cute-dsl")
