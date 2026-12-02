@@ -116,6 +116,35 @@ class FP8Weight(nn.Module):
         return out
 
 
+class MXFP8Weight(nn.Module):
+    """Pre-quantized Blackwell sm_120 Native MXFP8 weight (group=32 micro-scales, 468.7 TFLOPS via cuDNN)."""
+
+    def __init__(self, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> None:
+        super().__init__()
+        self.out_features, self.in_features = weight.shape
+        dev = weight.device
+        w_bf16 = weight.detach().to(torch.bfloat16).contiguous()
+        wq, wsf = flashinfer.mxfp8_quantize(w_bf16, backend="cute-dsl")
+        self.register_buffer("wq_t", wq.t())
+        self.register_buffer("wsf_t", wsf.t())
+        if bias is not None:
+            self.register_buffer("bias", bias.detach().to(torch.bfloat16).contiguous())
+        else:
+            self.bias = None
+
+    def matmul_mxfp8(self, x2d: torch.Tensor, add_bias: bool = True) -> torch.Tensor:
+        M = x2d.shape[0]
+        pad_m = (32 - (M % 32)) % 32
+        x_in = F.pad(x2d, (0, 0, 0, pad_m)) if pad_m else x2d
+        xq, xsf = flashinfer.mxfp8_quantize(x_in, backend="cute-dsl")
+        out = flashinfer.mm_mxfp8(xq, self.wq_t, xsf, self.wsf_t, out_dtype=torch.bfloat16, backend="cudnn")
+        if pad_m:
+            out = out[:M]
+        if add_bias and self.bias is not None:
+            out = out + self.bias
+        return out
+
+
 class BF16Weight(nn.Module):
     """Lossless fused BF16 weight matrix [N, K] + optional BF16 bias (0% quantization!)."""
 
@@ -148,6 +177,8 @@ def _make_weight(
         b = lin_a.bias.detach() if lin_a.bias is not None else None
     if fmt == "nvfp4":
         return NVFP4Weight(w, b, backend=nvfp4_backend)
+    if fmt == "mxfp8":
+        return MXFP8Weight(w, b)
     if fmt == "bf16":
         return BF16Weight(w, b)
     return FP8Weight(w, b)
@@ -415,11 +446,30 @@ class FastNVFP4Engine(nn.Module):
         if is_peft and enable_base_handoff:
             with omniref.base.disable_adapter():
                 m_raw = omniref._unwrap_base()
-                base_fmt = "bf16" if precision == "bf16" else "fp8"
-                self.base_weights_fp8 = _extract_block_weights(m_raw, fmt=base_fmt, use_peft_base=True)
-                if base_fmt == "bf16":
-                    # Keep clean BF16 base weights in CPU RAM (~8.5 GB) until handoff steps to stay under 11 GB VRAM!
+                if precision == "bf16":
+                    base_fmt = "bf16"
+                elif precision in ("mxfp8", "mxfp8_hq"):
+                    base_fmt = "mxfp8"
+                else:
+                    base_fmt = "fp8"
+                if precision == "mxfp8_hq":
+                    # Selective HQ Base Handoff: Softmax anchors + CrossAttn + first2/last2 blocks in 100% BF16!
+                    self.base_weights_fp8 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
+                    for idx, blk in enumerate(m_raw.blocks):
+                        bt = m_raw.block_attention_types[idx]
+                        sens_blk = (bt == "softmax") or (idx < 2) or (idx >= len(m_raw.blocks) - 2)
+                        f_main = "bf16" if sens_blk else "mxfp8"
+                        self.base_weights_fp8["qkv_gate"].append(_make_weight(_base_lin(blk.attn.qkv), _base_lin(blk.attn.output_gate), f_main, nvfp4_backend))
+                        self.base_weights_fp8["attn_proj"].append(_make_weight(_base_lin(blk.attn.proj), None, f_main, nvfp4_backend))
+                        self.base_weights_fp8["cross_q"].append(_make_weight(_base_lin(blk.cross_attn.q_linear), None, "bf16", nvfp4_backend))
+                        self.base_weights_fp8["cross_proj"].append(_make_weight(_base_lin(blk.cross_attn.proj), None, "bf16", nvfp4_backend))
+                        self.base_weights_fp8["mlp_gu"].append(_make_weight(_base_lin(blk.mlp.gate_proj), _base_lin(blk.mlp.up_proj), f_main, nvfp4_backend))
+                        self.base_weights_fp8["mlp_down"].append(_make_weight(_base_lin(blk.mlp.down_proj), None, f_main, nvfp4_backend))
                     self.base_weights_fp8.to("cpu")
+                else:
+                    self.base_weights_fp8 = _extract_block_weights(m_raw, fmt=base_fmt, use_peft_base=True)
+                    if base_fmt == "bf16":
+                        self.base_weights_fp8.to("cpu")
                 self.base_x_embedder_proj = copy.deepcopy(_base_lin(m_raw.x_embedder.proj))
                 self.base_beta_projs = nn.ModuleList()
                 self.base_kv_linears = nn.ModuleList()
@@ -443,25 +493,41 @@ class FastNVFP4Engine(nn.Module):
         self.attn_res_block_size = m.attn_res_block_size
         self.block_attention_types = list(m.block_attention_types)
 
-        # 3. Extract merged tuned weights into BF16, NVFP4, and/or FP8 (freeing redundant weights per-block to keep peak VRAM low!)
+        # 3. Extract merged tuned weights into BF16, MXFP8, NVFP4, and/or FP8 (freeing redundant weights per-block!)
         self.tuned_weights_nvfp4: Optional[nn.ModuleDict] = None
         self.tuned_weights_fp8: Optional[nn.ModuleDict] = None
         if precision in ("nvfp4", "nvfp4_fp8"):
             self.tuned_weights_nvfp4 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
-        if precision in ("fp8", "nvfp4_fp8", "bf16"):
+        if precision in ("fp8", "nvfp4_fp8", "bf16", "mxfp8", "mxfp8_hq"):
             self.tuned_weights_fp8 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
 
-        second_fmt = "bf16" if precision == "bf16" else "fp8"
-        for blk in m.blocks:
-            for fmt, target in (("nvfp4", self.tuned_weights_nvfp4), (second_fmt, self.tuned_weights_fp8)):
-                if target is None:
-                    continue
-                target["qkv_gate"].append(_make_weight(blk.attn.qkv, blk.attn.output_gate, fmt, nvfp4_backend))
-                target["attn_proj"].append(_make_weight(blk.attn.proj, None, fmt, nvfp4_backend))
-                target["cross_q"].append(_make_weight(blk.cross_attn.q_linear, None, fmt, nvfp4_backend))
-                target["cross_proj"].append(_make_weight(blk.cross_attn.proj, None, fmt, nvfp4_backend))
-                target["mlp_gu"].append(_make_weight(blk.mlp.gate_proj, blk.mlp.up_proj, fmt, nvfp4_backend))
-                target["mlp_down"].append(_make_weight(blk.mlp.down_proj, None, fmt, nvfp4_backend))
+        for idx, blk in enumerate(m.blocks):
+            bt = m.block_attention_types[idx]
+            if precision == "bf16":
+                f_main, f_cross = "bf16", "bf16"
+            elif precision == "mxfp8":
+                f_main, f_cross = "mxfp8", "mxfp8"
+            elif precision == "mxfp8_hq":
+                sens_blk = (bt == "softmax") or (idx < 2) or (idx >= self.depth - 2)
+                f_main = "bf16" if sens_blk else "mxfp8"
+                f_cross = "bf16"
+            else:
+                f_main, f_cross = "fp8", "fp8"
+
+            if self.tuned_weights_nvfp4 is not None:
+                self.tuned_weights_nvfp4["qkv_gate"].append(_make_weight(blk.attn.qkv, blk.attn.output_gate, "nvfp4", nvfp4_backend))
+                self.tuned_weights_nvfp4["attn_proj"].append(_make_weight(blk.attn.proj, None, "nvfp4", nvfp4_backend))
+                self.tuned_weights_nvfp4["cross_q"].append(_make_weight(blk.cross_attn.q_linear, None, "nvfp4", nvfp4_backend))
+                self.tuned_weights_nvfp4["cross_proj"].append(_make_weight(blk.cross_attn.proj, None, "nvfp4", nvfp4_backend))
+                self.tuned_weights_nvfp4["mlp_gu"].append(_make_weight(blk.mlp.gate_proj, blk.mlp.up_proj, "nvfp4", nvfp4_backend))
+                self.tuned_weights_nvfp4["mlp_down"].append(_make_weight(blk.mlp.down_proj, None, "nvfp4", nvfp4_backend))
+            if self.tuned_weights_fp8 is not None:
+                self.tuned_weights_fp8["qkv_gate"].append(_make_weight(blk.attn.qkv, blk.attn.output_gate, f_main, nvfp4_backend))
+                self.tuned_weights_fp8["attn_proj"].append(_make_weight(blk.attn.proj, None, f_main, nvfp4_backend))
+                self.tuned_weights_fp8["cross_q"].append(_make_weight(blk.cross_attn.q_linear, None, f_cross, nvfp4_backend))
+                self.tuned_weights_fp8["cross_proj"].append(_make_weight(blk.cross_attn.proj, None, f_cross, nvfp4_backend))
+                self.tuned_weights_fp8["mlp_gu"].append(_make_weight(blk.mlp.gate_proj, blk.mlp.up_proj, f_main, nvfp4_backend))
+                self.tuned_weights_fp8["mlp_down"].append(_make_weight(blk.mlp.down_proj, None, f_main, nvfp4_backend))
             if free_bf16_block_weights:
                 blk.attn.qkv = nn.Identity()
                 blk.attn.output_gate = nn.Identity()
@@ -503,10 +569,10 @@ class FastNVFP4Engine(nn.Module):
             self.fn_attn_res = _attn_res_attend_fast
 
         self._rope_cache: Dict[tuple, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        if precision != "bf16":
+        self._offload_base = precision in ("bf16", "mxfp8_hq")
+        if not self._offload_base:
             self.to(dev)
         else:
-            # Keep base_weights_fp8 on CPU for BF16 lossless mode; move everything else to GPU
             self.omniref.to(dev)
             if self.tuned_weights_fp8 is not None:
                 self.tuned_weights_fp8.to(dev)
@@ -552,6 +618,8 @@ class FastNVFP4Engine(nn.Module):
         M = x2d.shape[0]
         if isinstance(w, BF16Weight):
             out = w.matmul_bf16(x2d, add_bias=add_bias)
+        elif isinstance(w, MXFP8Weight):
+            out = w.matmul_mxfp8(x2d, add_bias=add_bias)
         elif isinstance(w, NVFP4Weight):
             pad_m = (16 - (M % 16)) % 16
             x_in, x_gs = self.fn_pad_nvfp4(x2d, pad_m)
@@ -652,9 +720,9 @@ class FastNVFP4Engine(nn.Module):
             else:
                 teacache_state["accum"] = 0.0
 
-        # Select weight bank (auto-swaps CPU<->GPU once on handoff for low-VRAM lossless BF16 mode!)
+        # Select weight bank (auto-swaps CPU<->GPU once on handoff when _offload_base=True!)
         if use_base and self.base_weights_fp8 is not None:
-            if self.precision == "bf16" and next(self.base_weights_fp8.buffers()).device.type == "cpu":
+            if self._offload_base and next(self.base_weights_fp8.buffers()).device.type == "cpu":
                 if self.tuned_weights_fp8 is not None:
                     self.tuned_weights_fp8.to("cpu")
                 torch.cuda.empty_cache()
@@ -664,12 +732,12 @@ class FastNVFP4Engine(nn.Module):
             beta_list = self.base_beta_projs
             kv_list = self.base_kv_linears
         else:
-            if self.precision == "bf16" and self.tuned_weights_fp8 is not None and next(self.tuned_weights_fp8.buffers()).device.type == "cpu":
+            if self._offload_base and self.tuned_weights_fp8 is not None and next(self.tuned_weights_fp8.buffers()).device.type == "cpu":
                 if self.base_weights_fp8 is not None:
                     self.base_weights_fp8.to("cpu")
                 torch.cuda.empty_cache()
                 self.tuned_weights_fp8.to(x.device)
-            want_fp8 = (step_precision in ("fp8", "bf16")) or (self.tuned_weights_nvfp4 is None)
+            want_fp8 = (step_precision in ("fp8", "bf16", "mxfp8", "mxfp8_hq")) or (self.tuned_weights_nvfp4 is None)
             if want_fp8 and self.tuned_weights_fp8 is not None:
                 wdict = self.tuned_weights_fp8
                 use_nvfp4_step = False
@@ -806,6 +874,9 @@ class FastNVFP4Engine(nn.Module):
                 if isinstance(mlp_down_list[idx], BF16Weight):
                     h_bf = self.fn_silu_bf16(gu2d, mlp_gu_list[idx].bias)
                     mlp_out = mlp_down_list[idx].matmul_bf16(h_bf, add_bias=True).reshape(B, N, C)
+                elif isinstance(mlp_down_list[idx], MXFP8Weight):
+                    h_bf = self.fn_silu_bf16(gu2d, mlp_gu_list[idx].bias)
+                    mlp_out = mlp_down_list[idx].matmul_mxfp8(h_bf, add_bias=True).reshape(B, N, C)
                 elif use_nvfp4_step:
                     h_act, h_gs = self.fn_silu_nvfp4(gu2d, mlp_gu_list[idx].bias, pad_m)
                     h_fp4, h_sf = flashinfer.nvfp4_quantize(h_act, h_gs, backend="cute-dsl")
