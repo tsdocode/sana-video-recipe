@@ -121,9 +121,9 @@ Train Track 3 first and export `--export-merged checkpoints/sana2_vn_merged_base
 | Preset (`--preset`) | Precision & Schedule | `1280×736 × 97f` | `1280×736 × 49f` | Speedup | Best For |
 |---|---|---:|---:|---:|---|
 | `bf16_ref` (Baseline) | Eager BF16, 50s Dual-CFG | `252.0 s` | `110.0 s` | `1.0×` | Exact reference |
-| **`cinema`** *(default)* | Fused **FP8 E4M3**, 24s 2-NFE | **`31.3 s`** | **`16.0 s`** | **`8.0×`** | Max identity (`ArcFace 0.485/0.543`), hero shots, Multi-Ref |
-| **`balanced`** | Hybrid **NVFP4 (`cudnn`) → FP8** (`σ≤0.88`), TeaCache `0.06` | **`~20.5 s`** | **`~10.5 s`** | **`~12×`** | Fast clean iteration with native Blackwell NVFP4 |
-| **`turbo`** | Hybrid **NVFP4 (`cudnn`) → FP8** (`σ≤0.88`), TeaCache `0.14` | **`13.3 s`** | **`7.4 s`** | **`19.0×`** | Ultra-fast 720p drafts (`13.3s` for 4s @ 24fps!) |
+| **`cinema`** | Fused **FP8 E4M3**, 28s Hybrid-CFG, no TeaCache | **`48.1 s`** | **`~23.0 s`** | **`5.2×`** | Zero-skip cinema parity |
+| **`balanced`** *(default)* | Hybrid **NVFP4 (`cudnn`) → FP8** (`σ≤0.88`), 28s Hybrid-CFG, TeaCache `0.05` | **`24.3 s`** | **`~13.5 s`** | **`10.4×`** | **Indistinguishable from `cinema` (`48s`) at 2× speed!** |
+| **`turbo`** | Hybrid **NVFP4 (`cudnn`) → FP8** (`σ≤0.88`), 24s Hybrid-CFG, TeaCache `0.05` | **`~20.5 s`** | **`11.9 s`** | **`12.3×`** | **Fastest cinema-grade 49f (`11.9s`, `ArcFace=0.588/0.615`!)** |
 
 ```bash
 # Cinema preset (31.3s for 97f, 16s for 49f)

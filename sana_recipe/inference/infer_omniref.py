@@ -45,9 +45,9 @@ from sana_recipe.utils import (
 )
 
 PRESETS = {
-    "cinema": dict(precision="fp8", steps=24, cfg_mode="2nfe", teacache=0.0, fp8_polish_sigma=1.01),
-    "balanced": dict(precision="nvfp4_fp8", steps=24, cfg_mode="2nfe", teacache=0.06, fp8_polish_sigma=0.88),
-    "turbo": dict(precision="nvfp4_fp8", steps=24, cfg_mode="2nfe", teacache=0.14, fp8_polish_sigma=0.88),
+    "cinema": dict(precision="fp8", steps=28, cfg_mode="hybrid", teacache=0.0, fp8_polish_sigma=1.01),
+    "balanced": dict(precision="nvfp4_fp8", steps=28, cfg_mode="hybrid", teacache=0.05, fp8_polish_sigma=0.88),
+    "turbo": dict(precision="nvfp4_fp8", steps=24, cfg_mode="hybrid", teacache=0.05, fp8_polish_sigma=0.88),
     "bf16_ref": dict(precision="bf16", steps=50, cfg_mode="dual", teacache=0.0, fp8_polish_sigma=1.01),
 }
 
@@ -64,7 +64,7 @@ def main() -> None:
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--num-frames", type=int, default=97, help="Must satisfy (num_frames - 1) % 8 == 0")
     p.add_argument("--fps", type=int, default=24)
-    p.add_argument("--preset", type=str, default="cinema", choices=list(PRESETS.keys()), help="Speed/quality preset (default: cinema)")
+    p.add_argument("--preset", type=str, default="balanced", choices=list(PRESETS.keys()), help="Speed/quality preset (default: balanced)")
     p.add_argument("--precision", type=str, default=None, choices=["nvfp4_fp8", "fp8", "nvfp4", "bf16"])
     p.add_argument("--steps", type=int, default=None)
     p.add_argument("--cfg-mode", type=str, default=None, choices=["2nfe", "hybrid", "dual"])
@@ -73,7 +73,7 @@ def main() -> None:
     p.add_argument("--flow-shift", type=float, default=7.0, help="Matches training shift (7.0 gives 3x more face-lock steps than 12.0)")
     p.add_argument("--cfg-txt", type=float, default=6.5)
     p.add_argument("--cfg-ref", type=float, default=4.4)
-    p.add_argument("--cfg-2nfe", type=float, default=5.5)
+    p.add_argument("--cfg-2nfe", type=float, default=5.0)
     p.add_argument("--handoff-sigma", type=float, default=0.30, help="Base Detail Handoff for final crisp steps")
     p.add_argument("--id-scale", type=float, default=1.25)
     p.add_argument("--ref-size", type=int, default=512)
