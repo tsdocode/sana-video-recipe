@@ -412,17 +412,25 @@ class FastNVFP4Engine(nn.Module):
         self.attn_res_block_size = m.attn_res_block_size
         self.block_attention_types = list(m.block_attention_types)
 
-        # 3. Quantize merged tuned weights into NVFP4 and/or FP8
+        # 3. Quantize merged tuned weights into NVFP4 and/or FP8 (freeing BF16 block weights per-block to keep peak VRAM low!)
         self.tuned_weights_nvfp4: Optional[nn.ModuleDict] = None
         self.tuned_weights_fp8: Optional[nn.ModuleDict] = None
         if precision in ("nvfp4", "nvfp4_fp8"):
-            self.tuned_weights_nvfp4 = _extract_block_weights(m, fmt="nvfp4", use_peft_base=False, nvfp4_backend=nvfp4_backend)
+            self.tuned_weights_nvfp4 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
         if precision in ("fp8", "nvfp4_fp8"):
-            self.tuned_weights_fp8 = _extract_block_weights(m, fmt="fp8", use_peft_base=False)
+            self.tuned_weights_fp8 = nn.ModuleDict({k: nn.ModuleList() for k in ("qkv_gate", "attn_proj", "cross_q", "cross_proj", "mlp_gu", "mlp_down")})
 
-        # 4. Drop redundant BF16 block weights (~8.5 GB VRAM freed!)
-        if free_bf16_block_weights:
-            for blk in m.blocks:
+        for blk in m.blocks:
+            for fmt, target in (("nvfp4", self.tuned_weights_nvfp4), ("fp8", self.tuned_weights_fp8)):
+                if target is None:
+                    continue
+                target["qkv_gate"].append(_make_weight(blk.attn.qkv, blk.attn.output_gate, fmt, nvfp4_backend))
+                target["attn_proj"].append(_make_weight(blk.attn.proj, None, fmt, nvfp4_backend))
+                target["cross_q"].append(_make_weight(blk.cross_attn.q_linear, None, fmt, nvfp4_backend))
+                target["cross_proj"].append(_make_weight(blk.cross_attn.proj, None, fmt, nvfp4_backend))
+                target["mlp_gu"].append(_make_weight(blk.mlp.gate_proj, blk.mlp.up_proj, fmt, nvfp4_backend))
+                target["mlp_down"].append(_make_weight(blk.mlp.down_proj, None, fmt, nvfp4_backend))
+            if free_bf16_block_weights:
                 blk.attn.qkv = nn.Identity()
                 blk.attn.output_gate = nn.Identity()
                 blk.attn.proj = nn.Identity()
@@ -431,6 +439,7 @@ class FastNVFP4Engine(nn.Module):
                 blk.mlp.gate_proj = nn.Identity()
                 blk.mlp.up_proj = nn.Identity()
                 blk.mlp.down_proj = nn.Identity()
+        if free_bf16_block_weights:
             torch.cuda.empty_cache()
 
         # 5. Bind compiled or eager pure-PyTorch helper kernels (dynamic=True avoids shape-recompiles!)
@@ -790,6 +799,7 @@ def fast_sample_dpm2m(
     teacache_end_frac: float = 0.85,
     seed: int = 42,
     device: torch.device = torch.device("cuda:0"),
+    progress_cb=None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Fast Flow-Matching Adams-Bashforth 2M sampler with Blackwell NVFP4/FP8 + TeaCache + Base Handoff."""
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -899,6 +909,9 @@ def fast_sample_dpm2m(
             v_step = v
         z = z + dt * v_step
         prev_v, prev_dt = v, dt
+        if progress_cb is not None:
+            mode_lbl = "Base-FP8" if in_handoff else step_prec.upper()
+            progress_cb(i + 1, steps, mode_lbl)
 
     torch.cuda.synchronize()
     dit_s = time.perf_counter() - t_start

@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>SANA-Video 2.0 Studio · RTX 5090 NVFP4</title>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --card: #141823;
+      --card2: #1b2130;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f3f6fc;
+      --muted: #8e9bb3;
+      --accent: #10b981;
+      --accent2: #3b82f6;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      font-size: 15px; line-height: 1.45;
+      overflow-x: hidden;
+    }
+    .app {
+      max-width: 560px;
+      margin: 0 auto;
+      padding: 12px 14px calc(98px + env(safe-area-inset-bottom));
+    }
+    /* Sticky top bar */
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 0 12px;
+      background: linear-gradient(180deg, rgba(11,13,18,0.96) 70%, rgba(11,13,18,0));
+      backdrop-filter: blur(10px);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .logo {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, #10b981, #3b82f6);
+      display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #05110d;
+      box-shadow: 0 4px 16px rgba(16,185,129,0.28);
+    }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 12px; font-weight: 600;
+      padding: 6px 10px; border-radius: 999px;
+      background: var(--card); border: 1px solid var(--border);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+    .dot.ready { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .dot.busy { background: var(--accent2); animation: pulse 1.1s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .section-title {
+      font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--muted); margin: 0 0 10px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+
+    /* Segmented tabs */
+    .segmented {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+      background: #0e1119; padding: 4px; border-radius: 12px;
+      border: 1px solid var(--border);
+    }
+    .seg-btn {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 10px 6px; border-radius: 9px; font-weight: 600; font-size: 13px;
+      cursor: pointer; transition: all 0.16s ease;
+    }
+    .seg-btn.active {
+      background: linear-gradient(135deg, rgba(16,185,129,0.22), rgba(59,130,246,0.22));
+      color: #fff; box-shadow: inset 0 0 0 1px rgba(16,185,129,0.45);
+    }
+
+    /* Upload cards */
+    .ref-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+    .ref-grid.two { grid-template-columns: 1fr 1fr; }
+    .upload-box {
+      position: relative;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      min-height: 152px; border-radius: 14px;
+      border: 1.5px dashed rgba(255,255,255,0.18);
+      background: var(--card2); overflow: hidden; cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .upload-box:active { transform: scale(0.99); }
+    .upload-box.has-img { border-style: solid; border-color: rgba(16,185,129,0.55); }
+    .upload-box input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+    .upload-box img.preview {
+      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+    }
+    .upload-placeholder { text-align: center; padding: 14px; color: var(--muted); pointer-events: none; }
+    .upload-placeholder .icon { font-size: 26px; display: block; margin-bottom: 4px; }
+    .upload-placeholder strong { color: var(--text); font-size: 14px; display: block; }
+    .upload-badge {
+      position: absolute; bottom: 8px; left: 8px; z-index: 3;
+      background: rgba(11,13,18,0.82); color: #fff; font-size: 11px; font-weight: 600;
+      padding: 4px 8px; border-radius: 8px; backdrop-filter: blur(6px);
+    }
+    .clear-btn {
+      position: absolute; top: 8px; right: 8px; z-index: 4;
+      width: 28px; height: 28px; border-radius: 50%; border: 0;
+      background: rgba(11,13,18,0.82); color: #fff; font-size: 15px; cursor: pointer;
+      display: none; align-items: center; justify-content: center;
+    }
+    .upload-box.has-img .clear-btn { display: flex; }
+
+    /* Sample faces strip */
+    .samples-row {
+      display: flex; gap: 8px; overflow-x: auto; padding: 8px 0 2px;
+      scrollbar-width: none;
+    }
+    .samples-row::-webkit-scrollbar { display: none; }
+    .sample-chip {
+      flex: 0 0 auto; display: flex; align-items: center; gap: 7px;
+      padding: 5px 10px 5px 5px; border-radius: 999px;
+      background: var(--card2); border: 1px solid var(--border);
+      color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .sample-chip img { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; }
+    .sample-chip.selected { border-color: var(--accent); background: rgba(16,185,129,0.14); }
+
+    /* Prompt */
+    textarea {
+      width: 100%; min-height: 92px; resize: vertical;
+      background: #0e1119; color: var(--text);
+      border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; font-family: inherit; font-size: 16px; /* >=16px avoids iOS zoom! */
+      outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    .chips { display: flex; gap: 6px; overflow-x: auto; padding-top: 8px; scrollbar-width: none; }
+    .chips::-webkit-scrollbar { display: none; }
+    .chip {
+      flex: 0 0 auto; border: 1px solid var(--border); background: var(--card2);
+      color: #c8d3e6; padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      cursor: pointer; white-space: nowrap;
+    }
+    .chip:active { background: rgba(16,185,129,0.2); border-color: var(--accent); }
+
+    /* Settings pills */
+    .pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .pill-row:last-child { margin-bottom: 0; }
+    .pill-group-label { width: 100%; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 2px; }
+    .pill {
+      flex: 1 1 auto; text-align: center;
+      padding: 9px 10px; border-radius: 10px;
+      border: 1px solid var(--border); background: #0e1119;
+      color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .pill.active {
+      background: rgba(16,185,129,0.18); color: #fff; border-color: var(--accent);
+    }
+    .pill small { display: block; font-size: 10px; font-weight: 500; opacity: 0.78; margin-top: 1px; }
+
+    /* Advanced drawer */
+    details.adv { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+    details.adv summary {
+      font-size: 13px; color: var(--muted); font-weight: 600; cursor: pointer; list-style: none;
+      display: flex; align-items: center; justify-content: space-between; padding: 4px 0;
+    }
+    .adv-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+    .adv-field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .adv-field input {
+      width: 100%; background: #0e1119; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px; font-size: 15px;
+    }
+
+    /* Progress & Result */
+    .progress-card { display: none; }
+    .progress-card.show { display: block; }
+    .bar-track {
+      width: 100%; height: 10px; border-radius: 999px;
+      background: #0e1119; overflow: hidden; margin: 10px 0 8px;
+    }
+    .bar-fill {
+      height: 100%; width: 6%; border-radius: 999px;
+      background: linear-gradient(90deg, #10b981, #3b82f6);
+      transition: width 0.25s ease;
+    }
+    .prog-meta { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
+    .prog-meta strong { color: var(--text); }
+
+    .result-card { display: none; }
+    .result-card.show { display: block; }
+    .video-wrap {
+      width: 100%; border-radius: 12px; overflow: hidden; background: #000;
+      border: 1px solid var(--border);
+    }
+    .video-wrap video { width: 100%; display: block; max-height: 68vh; background: #000; }
+    .meta-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .badge {
+      font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 8px;
+      background: var(--card2); border: 1px solid var(--border); color: #dce5f5;
+    }
+    .badge.green { background: rgba(16,185,129,0.16); border-color: rgba(16,185,129,0.45); color: #6ee7b7; }
+    .action-row { display: flex; gap: 8px; margin-top: 10px; }
+    .btn-sec {
+      flex: 1; text-align: center; text-decoration: none;
+      padding: 11px 12px; border-radius: 12px; font-weight: 700; font-size: 14px;
+      background: var(--card2); color: var(--text); border: 1px solid var(--border); cursor: pointer;
+    }
+
+    /* History */
+    .history-list { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .hist-item {
+      background: var(--card2); border: 1px solid var(--border); border-radius: 12px;
+      overflow: hidden; cursor: pointer;
+    }
+    .hist-item img { width: 100%; aspect-ratio: 16/9; object-fit: cover; display: block; background: #000; }
+    .hist-info { padding: 8px; font-size: 11px; color: var(--muted); }
+    .hist-info strong { display: block; color: var(--text); font-size: 12px; margin-bottom: 2px; }
+
+    /* Bottom sticky Generate button */
+    .sticky-cta {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+      padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+      background: linear-gradient(0deg, rgba(11,13,18,0.98) 72%, rgba(11,13,18,0));
+      backdrop-filter: blur(10px);
+    }
+    .sticky-cta-inner { max-width: 560px; margin: 0 auto; }
+    .gen-btn {
+      width: 100%; border: 0; border-radius: 14px; padding: 15px 18px;
+      font-size: 16px; font-weight: 800; letter-spacing: 0.01em;
+      color: #04130d;
+      background: linear-gradient(135deg, #10b981, #34d399);
+      box-shadow: 0 8px 24px rgba(16,185,129,0.32);
+      cursor: pointer; transition: transform 0.12s, opacity 0.15s;
+    }
+    .gen-btn:active { transform: scale(0.985); }
+    .gen-btn:disabled { opacity: 0.5; cursor: not-allowed; background: #334155; color: #cbd5e1; box-shadow: none; }
+    .error-banner {
+      display: none; background: rgba(239,68,68,0.16); border: 1px solid rgba(239,68,68,0.45);
+      color: #fca5a5; border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px;
+    }
+    .error-banner.show { display: block; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">S2</div>
+        <div>
+          <h1>SANA-Video 2.0 Studio</h1>
+          <small>RTX 5090 · Blackwell NVFP4 → FP8</small>
+        </div>
+      </div>
+      <div class="status-pill" id="statusPill">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">Loading...</span>
+      </div>
+    </header>
+
+    <div class="error-banner" id="errorBanner"></div>
+
+    <!-- Mode Switcher -->
+    <section class="card">
+      <div class="section-title">Chế độ tạo video</div>
+      <div class="segmented" id="modeTabs">
+        <button class="seg-btn active" data-mode="single">Single-Ref</button>
+        <button class="seg-btn" data-mode="multi">Multi-Ref (2)</button>
+        <button class="seg-btn" data-mode="t2v">Text-to-Video</button>
+      </div>
+    </section>
+
+    <!-- Reference Photos -->
+    <section class="card" id="refSection">
+      <div class="section-title">
+        <span id="refTitle">Ảnh gương mặt tham chiếu</span>
+        <span style="font-size:11px;font-weight:500;">Chụp / Chọn từ máy</span>
+      </div>
+      <div class="ref-grid" id="refGrid">
+        <div class="upload-box" id="box0">
+          <input type="file" id="file0" accept="image/*" />
+          <img class="preview" id="prev0" style="display:none;" alt="" />
+          <div class="upload-placeholder" id="ph0">
+            <span class="icon">📷</span>
+            <strong>Chọn ảnh khuôn mặt</strong>
+            <span style="font-size:12px;">Hỗ trợ selfie / chân dung</span>
+          </div>
+          <span class="upload-badge" id="badge0" style="display:none;">Person 1</span>
+          <button class="clear-btn" type="button" onclick="clearSlot(0, event)">×</button>
+        </div>
+
+        <div class="upload-box" id="box1" style="display:none;">
+          <input type="file" id="file1" accept="image/*" />
+          <img class="preview" id="prev1" style="display:none;" alt="" />
+          <div class="upload-placeholder" id="ph1">
+            <span class="icon">📷</span>
+            <strong>Người thứ 2 (Phải)</strong>
+            <span style="font-size:12px;">Chọn ảnh thứ 2</span>
+          </div>
+          <span class="upload-badge" id="badge1" style="display:none;">Person 2</span>
+          <button class="clear-btn" type="button" onclick="clearSlot(1, event)">×</button>
+        </div>
+      </div>
+
+      <div style="margin-top:10px;font-size:11px;color:var(--muted);font-weight:600;">Hoặc chạm chọn mặt mẫu test nhanh:</div>
+      <div class="samples-row" id="samplesRow"></div>
+    </section>
+
+    <!-- Prompt -->
+    <section class="card">
+      <div class="section-title">
+        <span>Prompt cảnh quay (EN / VI)</span>
+      </div>
+      <textarea id="promptInput" placeholder="Mô tả cảnh quay điện ảnh...">A cinematic 35mm medium close-up of a young woman with long brown hair standing on a scenic mountain overlook during golden hour sunset, warm golden rim light illuminating her hair and smiling face as soft sunlit hills stretch behind her. Natural realistic skin texture, shallow depth of field, gentle smooth camera push-in.</textarea>
+      <div class="chips" id="promptChips"></div>
+    </section>
+
+    <!-- Speed & Format Settings -->
+    <section class="card">
+      <div class="section-title">Tốc độ & Định dạng</div>
+
+      <div class="pill-row" id="durPills">
+        <div class="pill-group-label">Thời lượng (24fps)</div>
+        <button class="pill active" data-val="49">2 giây (49f)<small>~12s tạo</small></button>
+        <button class="pill" data-val="97">4 giây (97f)<small>~24s tạo</small></button>
+      </div>
+
+      <div class="pill-row" id="presetPills">
+        <div class="pill-group-label">Chất lượng / Tốc độ</div>
+        <button class="pill" data-val="turbo">Turbo<small>NVFP4→FP8 · 24s</small></button>
+        <button class="pill active" data-val="balanced">Balanced ★<small>NVFP4→FP8 · 28s</small></button>
+        <button class="pill" data-val="cinema">Cinema<small>Pure FP8 · 28s</small></button>
+      </div>
+
+      <div class="pill-row" id="aspectPills">
+        <div class="pill-group-label">Khung hình</div>
+        <button class="pill active" data-val="16:9">16:9 Ngang<small>1280×736</small></button>
+        <button class="pill" data-val="9:16">9:16 Dọc<small>736×1280</small></button>
+      </div>
+
+      <details class="adv">
+        <summary><span>Tùy chỉnh nâng cao (Seed, ID Scale, Handoff)</span><span>▾</span></summary>
+        <div class="adv-grid">
+          <div class="adv-field">
+            <label>Seed (-1 random)</label>
+            <input type="number" id="seedInput" value="-1" />
+          </div>
+          <div class="adv-field">
+            <label>ID Scale</label>
+            <input type="number" id="idScaleInput" value="1.25" step="0.05" min="0" max="2.5" />
+          </div>
+          <div class="adv-field">
+            <label>Base Handoff</label>
+            <input type="number" id="handoffInput" value="0.30" step="0.05" min="0" max="0.6" />
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Live Progress -->
+    <section class="card progress-card" id="progressCard">
+      <div class="section-title">
+        <span>Đang render trên RTX 5090</span>
+        <strong id="progElapsed" style="color:var(--accent);">0.0s</strong>
+      </div>
+      <div class="bar-track"><div class="bar-fill" id="barFill"></div></div>
+      <div class="prog-meta">
+        <span id="progStage">Queued...</span>
+        <strong id="progPct">0%</strong>
+      </div>
+    </section>
+
+    <!-- Latest Result -->
+    <section class="card result-card" id="resultCard">
+      <div class="section-title">
+        <span>Kết quả mới nhất</span>
+        <span id="resTimeBadge" style="color:var(--accent);font-weight:700;"></span>
+      </div>
+      <div class="video-wrap">
+        <video id="resultVideo" controls playsinline autoplay muted loop></video>
+      </div>
+      <div class="meta-badges" id="resBadges"></div>
+      <div class="action-row">
+        <a class="btn-sec" id="downloadBtn" href="#" download>⬇ Tải MP4</a>
+        <button class="btn-sec" type="button" onclick="window.scrollTo({top:0,behavior:'smooth'})">↻ Tạo tiếp</button>
+      </div>
+    </section>
+
+    <!-- History Gallery -->
+    <section class="card" id="historyCard" style="display:none;">
+      <div class="section-title"><span>Video đã tạo gần đây</span></div>
+      <div class="history-list" id="historyList"></div>
+    </section>
+  </div>
+
+  <!-- Sticky Bottom CTA -->
+  <div class="sticky-cta">
+    <div class="sticky-cta-inner">
+      <button class="gen-btn" id="genBtn" disabled>⏳ Đang khởi động RTX 5090...</button>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      mode: "single",
+      num_frames: 49,
+      preset: "balanced",
+      aspect: "16:9",
+      ready: false,
+      busy: false,
+      files: [null, null],
+      sampleIds: ["", ""],
+      samples: [],
+      nextSlot: 0,
+    };
+
+    const SINGLE_PROMPTS = [
+      { label: "🌅 Golden Hour", text: "A cinematic 35mm medium close-up of a person standing on a scenic mountain overlook during golden hour sunset, warm golden rim light illuminating their hair and smiling face as soft sunlit hills stretch behind them. Natural realistic skin texture, shallow depth of field, gentle smooth camera push-in." },
+      { label: "☕ Quán Cafe Sài Gòn", text: "A cinematic 35mm medium shot of a person sitting at a sunlit sidewalk coffee shop in Saigon during golden morning light, smiling warmly while sipping Vietnamese iced coffee, warm dappled sunlight through green street trees and soft bokeh traffic behind them. Natural realistic lighting." },
+      { label: "📚 Thư Viện Ấm", text: "A warm cinematic 35mm medium close-up of a person wearing a tailored dark jacket inside a cozy vintage wooden library lined with warm glowing bookshelves, smiling naturally and turning their head slightly as soft golden lamp light illuminates their face. Filmic bokeh." },
+      { label: "🌧️ Phố Đêm Neon", text: "A moody Wong Kar-wai inspired cinematic 35mm shot of a person walking slowly along a rain-slicked neon city street at night, warm amber and emerald reflections glowing softly on their face, gentle handheld camera movement, shallow depth of field." },
+    ];
+    const MULTI_PROMPTS = [
+      { label: "☕ Cafe 2 Người", text: "A cinematic 35mm medium two-shot of a man on the left and a woman on the right sitting together at a sunlit Parisian outdoor cafe table, smiling warmly at each other over ceramic coffee cups while golden morning sunlight filters through green leaves behind them. Smooth gentle camera push-in." },
+      { label: "📚 Thư Viện 2 Người", text: "A warm cinematic medium two-shot of a person on the left and a person on the right standing side by side inside a cozy vintage wooden library lined with old books, smiling and looking at an open book together as warm golden afternoon window light illuminates both of their faces." },
+      { label: "🌆 Dạo Phố Đêm", text: "A cinematic live-action medium two-shot of two people walking side by side down a softly lit European city street at twilight, talking and smiling naturally as warm cafe bokeh glows behind them." },
+    ];
+
+    function showError(msg) {
+      const el = document.getElementById("errorBanner");
+      if (!msg) { el.classList.remove("show"); return; }
+      el.textContent = msg;
+      el.classList.add("show");
+    }
+
+    function renderPromptChips() {
+      const list = state.mode === "multi" ? MULTI_PROMPTS : SINGLE_PROMPTS;
+      const box = document.getElementById("promptChips");
+      box.innerHTML = list.map((p, i) => `<button type="button" class="chip" data-idx="${i}">${p.label}</button>`).join("");
+      box.querySelectorAll(".chip").forEach(btn => {
+        btn.onclick = () => {
+          document.getElementById("promptInput").value = list[Number(btn.dataset.idx)].text;
+        };
+      });
+    }
+
+    function updateSlotUI(slot, previewUrl, label) {
+      const box = document.getElementById(`box${slot}`);
+      const img = document.getElementById(`prev${slot}`);
+      const ph = document.getElementById(`ph${slot}`);
+      const badge = document.getElementById(`badge${slot}`);
+      if (previewUrl) {
+        img.src = previewUrl;
+        img.style.display = "block";
+        ph.style.display = "none";
+        badge.textContent = label || `Person ${slot + 1}`;
+        badge.style.display = "inline-block";
+        box.classList.add("has-img");
+      } else {
+        img.src = "";
+        img.style.display = "none";
+        ph.style.display = "block";
+        badge.style.display = "none";
+        box.classList.remove("has-img");
+      }
+      renderSamples();
+    }
+
+    function clearSlot(slot, ev) {
+      if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+      state.files[slot] = null;
+      state.sampleIds[slot] = "";
+      document.getElementById(`file${slot}`).value = "";
+      updateSlotUI(slot, null, null);
+    }
+
+    [0, 1].forEach(slot => {
+      document.getElementById(`file${slot}`).addEventListener("change", (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        state.files[slot] = f;
+        state.sampleIds[slot] = "";
+        updateSlotUI(slot, URL.createObjectURL(f), slot === 0 ? (state.mode === "multi" ? "Left (1)" : "Uploaded") : "Right (2)");
+      });
+    });
+
+    function renderSamples() {
+      const row = document.getElementById("samplesRow");
+      row.innerHTML = state.samples.map(s => {
+        const isSel = state.sampleIds.includes(s.id);
+        return `<button type="button" class="sample-chip ${isSel ? "selected" : ""}" data-id="${s.id}">
+          <img src="${s.url}" alt="${s.name}" />
+          <span>${s.name}</span>
+        </button>`;
+      }).join("");
+      row.querySelectorAll(".sample-chip").forEach(btn => {
+        btn.onclick = () => {
+          const sid = btn.dataset.id;
+          const samp = state.samples.find(x => x.id === sid);
+          if (!samp) return;
+          let target = 0;
+          if (state.mode === "multi") {
+            if (!state.files[0] && !state.sampleIds[0]) target = 0;
+            else if (!state.files[1] && !state.sampleIds[1]) target = 1;
+            else { target = state.nextSlot; state.nextSlot = 1 - state.nextSlot; }
+          }
+          state.files[target] = null;
+          state.sampleIds[target] = sid;
+          document.getElementById(`file${target}`).value = "";
+          updateSlotUI(target, samp.url, target === 0 ? (state.mode === "multi" ? "Left · " + samp.name : samp.name) : "Right · " + samp.name);
+        };
+      });
+    }
+
+    // Mode switching
+    document.querySelectorAll("#modeTabs .seg-btn").forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll("#modeTabs .seg-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.mode = btn.dataset.mode;
+        const refSec = document.getElementById("refSection");
+        const refGrid = document.getElementById("refGrid");
+        const box1 = document.getElementById("box1");
+        if (state.mode === "t2v") {
+          refSec.style.display = "none";
+        } else if (state.mode === "multi") {
+          refSec.style.display = "block";
+          refGrid.classList.add("two");
+          box1.style.display = "flex";
+          document.getElementById("refTitle").textContent = "2 Ảnh gương mặt (Trái & Phải)";
+          document.getElementById("promptInput").value = MULTI_PROMPTS[0].text;
+        } else {
+          refSec.style.display = "block";
+          refGrid.classList.remove("two");
+          box1.style.display = "none";
+          document.getElementById("refTitle").textContent = "Ảnh gương mặt tham chiếu";
+          document.getElementById("promptInput").value = SINGLE_PROMPTS[0].text;
+        }
+        renderPromptChips();
+      };
+    });
+
+    function bindPills(containerId, key, parseNum = false) {
+      document.querySelectorAll(`#${containerId} .pill`).forEach(btn => {
+        btn.onclick = () => {
+          document.querySelectorAll(`#${containerId} .pill`).forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          state[key] = parseNum ? Number(btn.dataset.val) : btn.dataset.val;
+          updateGenBtnLabel();
+        };
+      });
+    }
+    bindPills("durPills", "num_frames", true);
+    bindPills("presetPills", "preset", false);
+    bindPills("aspectPills", "aspect", false);
+
+    function updateGenBtnLabel() {
+      const btn = document.getElementById("genBtn");
+      if (!state.ready) {
+        btn.disabled = true;
+        btn.textContent = "⏳ Đang khởi động RTX 5090...";
+        return;
+      }
+      if (state.busy) {
+        btn.disabled = true;
+        btn.textContent = "⚡ Đang tạo video trên GPU...";
+        return;
+      }
+      btn.disabled = false;
+      const est = state.num_frames === 49
+        ? (state.preset === "cinema" ? "~22s" : "~12s")
+        : (state.preset === "cinema" ? "~48s" : "~24s");
+      btn.textContent = `✨ Tạo Video ${state.num_frames === 49 ? "2s" : "4s"} (${est})`;
+    }
+
+    function showResult(res) {
+      const card = document.getElementById("resultCard");
+      const vid = document.getElementById("resultVideo");
+      const dl = document.getElementById("downloadBtn");
+      vid.src = res.video_url + "?t=" + Date.now();
+      vid.poster = res.poster_url || "";
+      dl.href = res.video_url;
+      dl.download = res.filename;
+      document.getElementById("resTimeBadge").textContent = `${res.total_s}s`;
+      const badges = [
+        `<span class="badge green">⚡ ${res.total_s}s (DiT ${res.dit_s}s + VAE ${res.vae_s}s)</span>`,
+        `<span class="badge">${res.resolution} · ${res.frames}f</span>`,
+        `<span class="badge">${res.preset}</span>`,
+        `<span class="badge">seed ${res.seed}</span>`,
+      ];
+      if (res.arcface !== null && res.arcface !== undefined) {
+        badges.push(`<span class="badge green">ID ${res.arcface}</span>`);
+      }
+      document.getElementById("resBadges").innerHTML = badges.join("");
+      card.classList.add("show");
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    async function loadHistory() {
+      try {
+        const resp = await fetch("/api/history");
+        const items = await resp.json();
+        const card = document.getElementById("historyCard");
+        const list = document.getElementById("historyList");
+        if (!items.length) { card.style.display = "none"; return; }
+        card.style.display = "block";
+        list.innerHTML = items.map((it, i) => `
+          <div class="hist-item" data-idx="${i}">
+            <img src="${it.poster_url}" loading="lazy" alt="" />
+            <div class="hist-info">
+              <strong>${it.total_s}s · ${it.frames}f · ${it.preset}</strong>
+              <span>${it.mode}${it.arcface ? " · ID " + it.arcface : ""}</span>
+            </div>
+          </div>
+        `).join("");
+        list.querySelectorAll(".hist-item").forEach(el => {
+          el.onclick = () => showResult(items[Number(el.dataset.idx)]);
+        });
+      } catch (e) {}
+    }
+
+    async function pollStatus() {
+      try {
+        const r = await fetch("/api/status");
+        const d = await r.json();
+        state.ready = d.ready;
+        const dot = document.getElementById("statusDot");
+        const txt = document.getElementById("statusText");
+        if (d.ready) {
+          dot.className = state.busy ? "dot busy" : "dot ready";
+          txt.textContent = state.busy ? "Rendering" : `Ready · ${d.vram_gb}GB`;
+          if (!state.samples.length && d.samples && d.samples.length) {
+            state.samples = d.samples;
+            // Pre-select first sample face for instant 1-tap testing!
+            state.sampleIds[0] = d.samples[0].id;
+            updateSlotUI(0, d.samples[0].url, d.samples[0].name);
+          }
+        } else {
+          dot.className = "dot";
+          txt.textContent = d.status_msg.slice(0, 22);
+          setTimeout(pollStatus, 2500);
+        }
+        updateGenBtnLabel();
+      } catch (e) {
+        setTimeout(pollStatus, 3000);
+      }
+    }
+
+    document.getElementById("genBtn").onclick = async () => {
+      showError("");
+      const prompt = document.getElementById("promptInput").value.trim();
+      if (!prompt) { showError("Anh nhập prompt mô tả cảnh quay giúp em nhé!"); return; }
+      if (state.mode === "single" && !state.files[0] && !state.sampleIds[0]) {
+        showError("Vui lòng chọn 1 ảnh gương mặt hoặc chạm mặt mẫu ở trên!"); return;
+      }
+      if (state.mode === "multi" && ((!state.files[0] && !state.sampleIds[0]) || (!state.files[1] && !state.sampleIds[1]))) {
+        showError("Chế độ Multi-Ref cần đủ 2 ảnh gương mặt (Trái & Phải)!"); return;
+      }
+
+      const fd = new FormData();
+      fd.append("prompt", prompt);
+      fd.append("mode", state.mode);
+      fd.append("preset", state.preset);
+      fd.append("num_frames", String(state.num_frames));
+      fd.append("aspect", state.aspect);
+      fd.append("seed", document.getElementById("seedInput").value || "-1");
+      fd.append("id_scale", document.getElementById("idScaleInput").value || "1.25");
+      fd.append("handoff_sigma", document.getElementById("handoffInput").value || "0.30");
+      if (state.files[0]) fd.append("ref_0", state.files[0]);
+      else fd.append("sample_ref_0", state.sampleIds[0]);
+      if (state.mode === "multi") {
+        if (state.files[1]) fd.append("ref_1", state.files[1]);
+        else fd.append("sample_ref_1", state.sampleIds[1]);
+      }
+
+      state.busy = true;
+      updateGenBtnLabel();
+      const progCard = document.getElementById("progressCard");
+      progCard.classList.add("show");
+      document.getElementById("barFill").style.width = "6%";
+      document.getElementById("progStage").textContent = "Đang gửi lên RTX 5090...";
+      document.getElementById("progPct").textContent = "0%";
+      document.getElementById("progElapsed").textContent = "0.0s";
+      progCard.scrollIntoView({ behavior: "smooth", block: "center" });
+
+      try {
+        const resp = await fetch("/api/generate", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "Generate failed");
+        const jobId = data.job_id;
+
+        const pollJob = async () => {
+          const jr = await fetch(`/api/jobs/${jobId}`);
+          const j = await jr.json();
+          const pct = Math.round((j.progress || 0) * 100);
+          document.getElementById("barFill").style.width = `${Math.max(6, pct)}%`;
+          document.getElementById("progStage").textContent = j.stage || j.status;
+          document.getElementById("progPct").textContent = `${pct}%`;
+          document.getElementById("progElapsed").textContent = `${(j.elapsed_s || 0).toFixed(1)}s`;
+
+          if (j.status === "done") {
+            state.busy = false;
+            progCard.classList.remove("show");
+            updateGenBtnLabel();
+            showResult(j.result);
+            loadHistory();
+            pollStatus();
+          } else if (j.status === "failed") {
+            state.busy = false;
+            progCard.classList.remove("show");
+            updateGenBtnLabel();
+            showError("Lỗi render: " + (j.error || "Unknown"));
+            pollStatus();
+          } else {
+            setTimeout(pollJob, 400);
+          }
+        };
+        pollJob();
+      } catch (err) {
+        state.busy = false;
+        progCard.classList.remove("show");
+        updateGenBtnLabel();
+        showError(err.message);
+      }
+    };
+
+    renderPromptChips();
+    pollStatus();
+    loadHistory();
+  </script>
+</body>
+</html>
