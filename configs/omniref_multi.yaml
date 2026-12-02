@@ -1,0 +1,49 @@
+# Track 2: Multiple-Reference Video Generation (2-4 People + Objects + Scene Composition)
+track: omniref_multi
+architecture:
+  wrapper: SanaVideo2OmniRef
+  max_ref_slots: 8            # Distinct negative temporal RoPE slots t = -1, -2, ..., -K
+  max_faces: 4                # Simultaneous ArcFace embeddings [B, M, 512] with face_slot_emb[m]
+  lora_rank: 128
+  lora_softmax_mlp: true
+  ref_resolution: 512
+
+curriculum:
+  stage1_single_warmup: "Start from converged Track 1 (Single-Ref) checkpoint so FaceID + relighting already work."
+  stage2_multi_image:
+    mode: image
+    multi_ref: true
+    max_refs: 4
+    steps: 1500
+    lr_lora: 6.0e-5
+    lr_id: 1.2e-4
+    bg_base_weight: 0.35
+    ref_jitter: 0.06
+    face_boost: 3.0
+    id_loss_weight: 0.14      # Multi-face differentiable ArcFace loss matched per subject!
+    data_mix:
+      multi_person_2to3: 0.45 # Two/three-person interaction frames + per-person white-bg SegFormer refs
+      person_plus_object: 0.30 # Person + isolated product/prop/outfit ref
+      single_person_anchor: 0.25 # Prevents single-ref regression
+  stage3_multi_video:
+    mode: joint
+    multi_ref: true
+    max_refs: 4
+    steps: 1200
+    lr_lora: 3.5e-5
+    lr_id: 8.0e-5
+    img_prob: 0.35
+    video_prob: 0.85
+    bg_base_weight: 0.30
+    flow_shift_vid: 6.0
+
+inference:
+  resolution: [1280, 736]
+  num_frames: 97
+  fps: 24
+  steps: 50
+  flow_shift: 7.0
+  cfg_txt: 6.5
+  cfg_ref: 4.2
+  id_scale: 1.20
+  handoff_sigma: 0.30

@@ -1,0 +1,51 @@
+# Track 1: Single-Subject Omni-Ref (Proven OmniRef V6 Recipe on SANA-Video 2.0 5B 720p)
+track: omniref_single
+architecture:
+  wrapper: SanaVideo2OmniRef
+  ref_layers: all_32          # ALL 24 GatedLinearAttention + 8 GatedSoftmaxAttention (11.4x stronger ID than 8-anchor-only)
+  face_id_layers: all_32      # 32L FaceIDCrossAdapter (ArcFace 512-d -> 16x1024 tokens, zero-init v_proj)
+  lora_rank: 128
+  lora_softmax_mlp: true      # Required for strong held-out identity lock
+  ref_resolution: 512         # Auto-tight SegFormer white-bg head crop (16x16 LTX-2.3 tokens)
+
+stage1_image_lock:
+  mode: image
+  steps: 1000                 # 1800-2400 from scratch, 1000 when polishing from converged ID ckpt
+  grad_accum: 4
+  lr_lora: 6.0e-5             # 1.3e-4 from scratch
+  lr_id: 1.2e-4               # 3.5e-4 from scratch
+  img_prob: 0.78              # 78% globally diverse cross-lighting photos (X2I) + 22% cinema frames
+  uncond_drop_prob: 0.12
+  bg_base_weight: 0.40        # Symmetric Soft-BG Frozen Base Preservation (identical on uncond & cond!)
+  ref_jitter: 0.06            # Breaks flat lighting copy-paste ("pasted-on face")
+  face_boost: 3.0
+  id_loss_weight: 0.14
+  id_max_sigma: 0.58
+  flow_shift_img: 3.5
+
+stage2_joint_video:
+  mode: joint
+  steps: 600                  # Scale to 1500-3000 when video dataset >= 5k diverse cinema clips
+  grad_accum: 4
+  lr_lora: 3.5e-5
+  lr_id: 8.0e-5
+  img_prob: 0.35              # 65% 49f/97f stride=1 cinema videos + 35% global cross-lighting images
+  video_prob: 0.85
+  uncond_drop_prob: 0.12
+  bg_base_weight: 0.30
+  ref_jitter: 0.05
+  face_boost: 3.5
+  id_loss_weight: 0.14
+  flow_shift_vid: 6.0
+
+inference:
+  resolution: [1280, 736]
+  num_frames: 97
+  fps: 24
+  steps: 50
+  sampler: dpm2m
+  flow_shift: 7.0             # Matches training shift; 3x more face-lock steps than shift=12.0
+  cfg_txt: 6.5
+  cfg_ref: 4.4
+  id_scale: 1.25
+  handoff_sigma: 0.30         # Last 3-4 steps use Frozen Base SANA-2.0 for crisp pores & bokeh

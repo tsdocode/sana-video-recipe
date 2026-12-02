@@ -1,0 +1,32 @@
+# Python & OS
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.DS_Store
+*.log
+
+# Large models, checkpoints, cached latents, media
+/checkpoints/
+/outputs/
+/data/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.mp4
+*.mkv
+*.mov
+*.tar
+*.tar.gz
+*.zip
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# Local secrets / env
+.env
+configs/paths.env
