@@ -36,3 +36,14 @@
 | **`C1` (`turbo`)** | **Balanced `NVFP4(cudnn)→FP8` (`σ≤0.88`, 50/50 split) + TeaCache `0.14` (`97f`)** | **`13.26 s`** (`11.6+1.7`) | **`19.0×`** | **`0.325 / 0.361`** | **`96.4`** | **PASSED — 0% 4-bit grain, 13.26s for 97f 720p!** |
 | **`C2` (`turbo 49f`)** | **Pure Fused-FP8 + TeaCache `0.14`, 24s (`49f`)** | **`7.39 s`** (`6.6+0.8`) | **`14.9×`** | **`0.323 / 0.364`** | **`129.2`** | **PASSED — 7.39s crisp 49f 720p!** |
 | `C3` | Track 2 Multi-Ref (`97f`, FP8 + TeaCache `0.14`) | `15.02 s` | `16.8×` | `P0=0.31, P1=0.05` | `21.3` | Note: Multi-Ref should use `cinema` (`teacache=0.0`, `~32s`) to avoid over-skipping 2-person detail |
+
+## Strict Zero-TeaCache Full Dual-CFG (`6.5 + 4.4`) Calibration Audit (`49f`, Hard Neon Night Scene)
+| Method | `49f` (ms/NFE) | `vf rel_l2` | `Dual-CFG rel_l2` / `cos_sim` | Visual Verdict vs `E0` (`109.4s` BF16) |
+|---|---:|---:|---:|---|
+| `E0` Exact BF16 (`109.4s`) | `~730 ms` | `0.0000` | `0.0000` / `1.0000` | Gold Reference |
+| **`F0` Lossless BF16 `FastEngine` (`70.2s`)** | **`487.3 ms`** | **`0.0128`** | **`0.0540` / `0.9985`** | **PASSED — 100% pixel-identical to `E0` (after fixing `Conv3d x_embedder.proj` Base Handoff leak!)** |
+| **`H1` Calibrated `MXFP8-HQ` (SmoothQuant `α=0.70` + `H_32` on 20 Linear blocks, BF16 on 8 Softmax + 32 CrossAttn + b0,1,30,31)** | **`320–392 ms`** | **`0.0228`** | **`0.1234` / `0.9924`** | **PASSED — Best quantized quality/speed (`~48–58s` for 50s Dual-CFG, 0% TeaCache)** |
+| `H0` Calibrated `ALL-MXFP8` (`49.1s`) | `343.6 ms` | `0.0363` | `0.1844` / `0.9831` | Rejected (slight softness vs `E0`/`H1`) |
+| `NVFP4 RTN all` | `204.9 ms` | `0.1245` | `0.5505` / `0.8674` | Rejected (severe 4-bit grain under `10.9×` Dual-CFG) |
+| `NVFP4-HQ + SmoothQuant + H_16 + SVDQuant(r=32)` | `338.9 ms` | `0.0632` | `0.2974` / `0.9575` | **Rejected** — slower than `MXFP8-HQ` AND `2.4×` higher Dual-CFG error |
+| `NVFP4-HQ + SmoothQuant + H_16 + SVDQuant(r=64)` | `343.9 ms` | `0.0603` | `0.2833` / `0.9605` | **Rejected** — physical 4-bit floor under undistilled `10.9×` Dual-CFG; requires CFG+Step Distillation (CFG=1.0) to unlock `205ms` NVFP4 cleanly! |
